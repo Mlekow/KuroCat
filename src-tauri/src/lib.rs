@@ -917,9 +917,7 @@ pub fn shutdown_pet_windows() {
     APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     obs::shutdown_obs_server();
     if let Some(app) = APP_HANDLE_FOR_SHUTDOWN.get() {
-        if let Some(cat) = app.get_webview_window(second_cat::LABEL) {
-            let _ = cat.destroy();
-        }
+        second_cat::shutdown(app);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -2498,8 +2496,7 @@ fn close_context_menu_inner(app: &AppHandle) {
 pub(crate) struct PetRuntimeStatus {
     visible: bool,
     paused_guard: bool,
-    second_cat_supported: bool,
-    second_cat_active: bool,
+    companions_supported: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -2522,8 +2519,7 @@ pub struct DisplaySelectorState {
 fn current_pet_runtime_status(app: &AppHandle) -> PetRuntimeStatus {
     PetRuntimeStatus {
         visible: is_pet_visible(app),
-        second_cat_supported: second_cat::supported(),
-        second_cat_active: app.get_webview_window(second_cat::LABEL).is_some(),
+        companions_supported: second_cat::supported(),
         paused_guard: app.state::<AppState>().paused_guard.load(Ordering::SeqCst),
     }
 }
@@ -9191,6 +9187,7 @@ pub fn run() {
             if should_hide_desktop_pet(&s) {
                 set_pet_visible(&handle, false);
             }
+            second_cat::start(handle.clone());
 
             if std::env::args().any(|a| a == "--demo") {
                 let demo_handle = handle.clone();
@@ -9298,7 +9295,9 @@ pub fn run() {
             open_context_menu,
             close_context_menu,
             get_pet_runtime_status,
-            second_cat::set_second_cat_enabled,
+            second_cat::get_companion_profiles,
+            second_cat::get_companion_skin,
+            second_cat::change_companion,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
             get_display_selector_state,

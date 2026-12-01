@@ -105,8 +105,7 @@ interface AdminStatus {
 interface PetRuntimeStatus {
   visible: boolean;
   pausedGuard: boolean;
-  secondCatSupported?: boolean;
-  secondCatActive?: boolean;
+  companionsSupported?: boolean;
 }
 
 interface DisplayOption {
@@ -632,11 +631,102 @@ function setToggleSwitch(id: string, on: boolean): void {
   el.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
+interface CompanionProfile {
+  id: number;
+  skin: string;
+  visible: boolean;
+}
+
+let companionProfiles: CompanionProfile[] = [];
+let companionsBusy = false;
+let companionsLoaded = false;
+
+async function refreshCompanions(): Promise<void> {
+  if (!petRuntimeStatus.companionsSupported) return;
+  companionProfiles = await invoke<CompanionProfile[]>('get_companion_profiles');
+  companionsLoaded = true;
+}
+
+function renderCompanionManager(): void {
+  const panel = document.getElementById('companion-manager');
+  const rows = document.getElementById('companion-rows');
+  const add = document.querySelector<HTMLButtonElement>('#companion-add');
+  if (!panel || !rows || !add) return;
+  panel.classList.toggle('hidden', !petRuntimeStatus.companionsSupported);
+  if (!petRuntimeStatus.companionsSupported) return;
+  add.disabled = !companionsLoaded || companionsBusy || companionProfiles.length >= 3;
+  rows.replaceChildren();
+  const addRow = (profile: CompanionProfile | null, index: number) => {
+    const row = document.createElement('div');
+    row.className = 'companion-row';
+    const name = document.createElement('label');
+    name.htmlFor = `companion-skin-${profile?.id ?? 'main'}`;
+    name.textContent = profile ? t('menu.companion_item', { number: index + 2 }) : t('menu.companion_main');
+    const controls = document.createElement('div');
+    controls.className = 'companion-controls';
+    const select = document.createElement('select');
+    select.id = name.htmlFor;
+    select.className = 'lang-select';
+    select.disabled = companionsBusy;
+    for (const skin of catList) {
+      if (profile && !skin.builtin) continue;
+      const option = document.createElement('option');
+      option.value = skin.id;
+      option.textContent = localizeBreedName(skin.id, skin.name, skin.builtin);
+      option.selected = skin.id === (profile?.skin ?? settings.catBreed);
+      select.append(option);
+    }
+    select.addEventListener('change', () => {
+      if (profile) void changeCompanions({ action: 'set', id: profile.id, skin: select.value });
+      else void applySettingsPatch({ catBreed: select.value });
+    });
+    controls.append(select);
+    if (profile) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.disabled = companionsBusy;
+      toggle.textContent = t(profile.visible ? 'menu.companion_hide' : 'menu.companion_show');
+      toggle.addEventListener('click', () => void changeCompanions({
+        action: 'set', id: profile.id, visible: !profile.visible,
+      }));
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.disabled = companionsBusy;
+      remove.textContent = t('menu.companion_remove');
+      remove.addEventListener('click', () => void changeCompanions({ action: 'remove', id: profile.id }));
+      controls.append(toggle, remove);
+    }
+    row.append(name, controls);
+    rows.append(row);
+  };
+  addRow(null, 0);
+  companionProfiles.forEach(addRow);
+}
+
+async function changeCompanions(
+  command: { action: 'add' | 'set' | 'remove'; id?: number; skin?: string; visible?: boolean },
+): Promise<void> {
+  if (companionsBusy || !companionsLoaded) return;
+  companionsBusy = true;
+  const error = document.getElementById('companion-error');
+  if (error) error.textContent = '';
+  renderCompanionManager();
+  try {
+    companionProfiles = await invoke<CompanionProfile[]>('change_companion', command);
+  } catch (reason) {
+    if (error) error.textContent = `${t('menu.companion_error')} ${String(reason)}`;
+    // The profile may be saved even when its native window failed to open.
+    await refreshCompanions().catch(console.warn);
+  } finally {
+    companionsBusy = false;
+    renderCompanionManager();
+  }
+}
+
 function syncPetRuntimeUI(): void {
   setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
   setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
-  setToggleSwitch('sw-second-cat', Boolean(petRuntimeStatus.secondCatActive));
-  document.getElementById('sw-second-cat')?.classList.toggle('hidden', !petRuntimeStatus.secondCatSupported);
+  renderCompanionManager();
 
   if (petStatusBannerEl) {
     const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
@@ -1427,21 +1517,6 @@ async function bootstrap(): Promise<void> {
             .catch(() => {});
           break;
         }
-        case 'toggle-second-cat': {
-          const button = document.querySelector<HTMLButtonElement>('#sw-second-cat');
-          const error = document.getElementById('second-cat-error');
-          if (!button || button.disabled) break;
-          button.disabled = true;
-          if (error) error.textContent = '';
-          void invoke<PetRuntimeStatus>('set_second_cat_enabled', { enabled: !petRuntimeStatus.secondCatActive })
-            .then((next) => {
-              petRuntimeStatus = next;
-              syncPetRuntimeUI();
-            })
-            .catch((reason) => { if (error) error.textContent = String(reason); })
-            .finally(() => { button.disabled = false; });
-          break;
-        }
         case 'toggle-pause-guard':
           void invoke<PetRuntimeStatus>('toggle_pause_guard_from_menu')
             .then((next) => {
@@ -1850,6 +1925,11 @@ async function bootstrap(): Promise<void> {
       });
     }
   }
+  document.getElementById('companion-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
+  await refreshCompanions().catch((reason) => {
+    const error = document.getElementById('companion-error');
+    if (error) error.textContent = String(reason);
+  });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
   onLocaleLoaded(() => {
     syncUI();

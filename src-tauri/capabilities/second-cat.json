@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "second-cat",
   "description": "Local passive companion: drag its own window and receive visibility events",
-  "windows": ["second-cat"],
+  "windows": ["companion-cat-*"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

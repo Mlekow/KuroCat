@@ -707,11 +707,15 @@
               <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
             </button>
 
-            <button class="toggle-row hidden" data-action="toggle-second-cat" type="button" role="switch" aria-checked="false" id="sw-second-cat">
-              <span class="toggle-label" data-i18n="menu.toggle_second_cat">显示第二只小猫</span>
-              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-            </button>
-            <span id="second-cat-error" role="status"></span>
+            <section class="companion-manager hidden" id="companion-manager" aria-labelledby="companion-heading">
+              <h3 id="companion-heading" data-i18n="menu.companion_heading">小猫管理</h3>
+              <div id="companion-rows"></div>
+              <button class="toggle-row" type="button" id="companion-add">
+                <span class="toggle-label" data-i18n="menu.companion_add">＋ 添加小猫</span>
+              </button>
+              <p class="companion-note" data-i18n="menu.companion_note">最多四只。新猫使用 2D，位置和皮肤会自动保存。</p>
+              <span id="companion-error" class="companion-note" role="status"></span>
+            </section>
 
             <button class="toggle-row" data-action="toggle-top" type="button" role="switch" aria-checked="true" id="sw-top">
               <span class="toggle-label" data-i18n="menu.toggle_top">始终置顶显示</span>
