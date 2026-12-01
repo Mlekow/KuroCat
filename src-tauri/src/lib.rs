@@ -18,6 +18,7 @@ mod mcp;
 mod obs;
 mod privacy;
 mod tray;
+mod second_cat;
 #[cfg(target_os = "macos")]
 mod trackpad;
 mod updater;
@@ -861,6 +862,7 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             update_macos_window_visible_cache(false);
         }
     }
+    second_cat::set_visible(app, visible);
     let _ = app.emit("kuro-pet-visibility", visible);
 }
 
@@ -915,6 +917,9 @@ pub fn shutdown_pet_windows() {
     APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     obs::shutdown_obs_server();
     if let Some(app) = APP_HANDLE_FOR_SHUTDOWN.get() {
+        if let Some(cat) = app.get_webview_window(second_cat::LABEL) {
+            let _ = cat.destroy();
+        }
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -2490,9 +2495,11 @@ fn close_context_menu_inner(app: &AppHandle) {
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PetRuntimeStatus {
+pub(crate) struct PetRuntimeStatus {
     visible: bool,
     paused_guard: bool,
+    second_cat_supported: bool,
+    second_cat_active: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -2515,6 +2522,8 @@ pub struct DisplaySelectorState {
 fn current_pet_runtime_status(app: &AppHandle) -> PetRuntimeStatus {
     PetRuntimeStatus {
         visible: is_pet_visible(app),
+        second_cat_supported: second_cat::supported(),
+        second_cat_active: app.get_webview_window(second_cat::LABEL).is_some(),
         paused_guard: app.state::<AppState>().paused_guard.load(Ordering::SeqCst),
     }
 }
@@ -9134,7 +9143,14 @@ pub fn run() {
             );
 
             // Forward settings / cats / privacy broadcasts to OBS SSE clients (1ns no-op when OBS is off)
-            handle.listen("kuro-settings", |ev| {
+            #[cfg(windows)]
+            let second_cat_handle = handle.clone();
+            handle.listen("kuro-settings", move |ev| {
+                #[cfg(windows)]
+                {
+                    let app = second_cat_handle.clone();
+                    let _ = second_cat_handle.run_on_main_thread(move || second_cat::apply_settings(&app));
+                }
                 obs::broadcast_raw("settings", ev.payload());
             });
             handle.listen("kuro-cats", |ev| {
@@ -9282,6 +9298,7 @@ pub fn run() {
             open_context_menu,
             close_context_menu,
             get_pet_runtime_status,
+            second_cat::set_second_cat_enabled,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
             get_display_selector_state,

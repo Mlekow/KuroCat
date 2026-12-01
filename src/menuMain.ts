@@ -105,6 +105,8 @@ interface AdminStatus {
 interface PetRuntimeStatus {
   visible: boolean;
   pausedGuard: boolean;
+  secondCatSupported?: boolean;
+  secondCatActive?: boolean;
 }
 
 interface DisplayOption {
@@ -633,6 +635,8 @@ function setToggleSwitch(id: string, on: boolean): void {
 function syncPetRuntimeUI(): void {
   setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
   setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
+  setToggleSwitch('sw-second-cat', Boolean(petRuntimeStatus.secondCatActive));
+  document.getElementById('sw-second-cat')?.classList.toggle('hidden', !petRuntimeStatus.secondCatSupported);
 
   if (petStatusBannerEl) {
     const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
@@ -1421,6 +1425,21 @@ async function bootstrap(): Promise<void> {
               syncPetRuntimeUI();
             })
             .catch(() => {});
+          break;
+        }
+        case 'toggle-second-cat': {
+          const button = document.querySelector<HTMLButtonElement>('#sw-second-cat');
+          const error = document.getElementById('second-cat-error');
+          if (!button || button.disabled) break;
+          button.disabled = true;
+          if (error) error.textContent = '';
+          void invoke<PetRuntimeStatus>('set_second_cat_enabled', { enabled: !petRuntimeStatus.secondCatActive })
+            .then((next) => {
+              petRuntimeStatus = next;
+              syncPetRuntimeUI();
+            })
+            .catch((reason) => { if (error) error.textContent = String(reason); })
+            .finally(() => { button.disabled = false; });
           break;
         }
         case 'toggle-pause-guard':

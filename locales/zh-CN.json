@@ -183,6 +183,7 @@
     "show_pet_btn": "显示小猫",
     "resume_pet_btn": "恢复监听",
     "toggle_pet_visible": "显示桌面小猫",
+    "toggle_second_cat": "显示第二只小猫",
     "toggle_pause_guard": "暂停监听并隐藏（防反作弊）",
     "display_short": "显示屏幕",
     "display_free": "自由摆放",
