@@ -12,6 +12,23 @@ pub(crate) struct Profile {
     skin: String,
     visible: bool,
     position: Option<(i32, i32)>,
+    #[serde(default = "default_size_percent")]
+    size_percent: u16,
+}
+
+fn default_size_percent() -> u16 {
+    100
+}
+
+#[cfg(any(windows, test))]
+fn normalize_size_percent(value: u16) -> u16 {
+    value.clamp(50, 150)
+}
+
+#[cfg(any(windows, test))]
+fn companion_dimensions(percent: u16) -> (f64, f64) {
+    let factor = f64::from(normalize_size_percent(percent)) / 100.0;
+    (260.0 * factor, 274.0 * factor)
 }
 
 #[cfg(any(windows, test))]
@@ -22,22 +39,39 @@ struct Profiles {
     cats: Vec<Profile>,
 }
 
+#[cfg(any(windows, test))]
+const DEFAULT_SKIN: &str = "ragdoll";
+
+#[cfg(any(windows, test))]
+fn resolve_skin<'a, T>(
+    catalog: &'a [T],
+    id: &str,
+    skin_id: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    catalog
+        .iter()
+        .find(|skin| skin_id(skin) == id)
+        .or_else(|| catalog.iter().find(|skin| skin_id(skin) == DEFAULT_SKIN))
+}
+
 #[cfg(windows)]
-fn builtin_skin(id: &str) -> Option<crate::cats::CatSkinConfig> {
-    crate::cats::builtin_cats()
-        .into_iter()
-        .find(|skin| skin.id == id)
+fn companion_skin<'a>(
+    skins: &'a [crate::cats::CatSkinConfig],
+    id: &str,
+) -> Option<&'a crate::cats::CatSkinConfig> {
+    resolve_skin(skins, id, |skin| &skin.id)
 }
 
 #[cfg(any(windows, test))]
 impl Profiles {
-    fn normalize(&mut self, valid_skin: impl Fn(&str) -> bool) {
+    fn normalize(&mut self) {
         let mut seen = std::collections::HashSet::new();
         self.cats.retain(|cat| cat.id != 0 && seen.insert(cat.id));
         self.cats.truncate(MAX_COMPANIONS);
         for cat in &mut self.cats {
-            if !valid_skin(&cat.skin) {
-                cat.skin = "ragdoll".into();
+            cat.size_percent = normalize_size_percent(cat.size_percent);
+            if cat.skin.trim().is_empty() {
+                cat.skin = DEFAULT_SKIN.into();
             }
         }
         self.next_id = self
@@ -59,6 +93,7 @@ impl Profiles {
             skin,
             visible: true,
             position: None,
+            size_percent: default_size_percent(),
         });
         Ok(id)
     }
@@ -197,7 +232,7 @@ mod windows {
         time::Duration,
     };
     use tauri::{
-        Emitter, EventTarget, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+        Emitter, EventTarget, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
         WebviewWindowBuilder,
     };
 
@@ -214,7 +249,7 @@ mod windows {
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
-        profiles.normalize(|id| builtin_skin(id).is_some());
+        profiles.normalize();
         Mutex::new(Store {
             profiles,
             dirty: false,
@@ -259,6 +294,7 @@ mod windows {
         app: &AppHandle,
         cat: &WebviewWindow,
         saved: Option<(i32, i32)>,
+        size_percent: u16,
         reflow: bool,
     ) -> tauri::Result<()> {
         let Some(main) = app.get_webview_window("main") else {
@@ -278,6 +314,7 @@ mod windows {
                     .position(|other| other.position() == m.position())
             })
             .unwrap_or(0);
+        let (width, height) = companion_dimensions(size_percent);
         let areas: Vec<_> = monitors
             .iter()
             .map(|m| {
@@ -285,7 +322,7 @@ mod windows {
                 let dpi = m.scale_factor();
                 (
                     frame((a.position.x, a.position.y), (a.size.width, a.size.height)),
-                    ((260.0 * dpi).ceil() as u32, (274.0 * dpi).ceil() as u32),
+                    ((width * dpi).ceil() as u32, (height * dpi).ceil() as u32),
                 )
             })
             .collect();
@@ -318,12 +355,10 @@ mod windows {
     }
 
     pub(super) fn recover_offscreen(app: &AppHandle) {
-        for cat in app
-            .webview_windows()
-            .into_values()
-            .filter(|w| id_from_window(w).is_some())
-        {
-            let _ = place(app, &cat, None, true);
+        for profile in profiles() {
+            if let Some(cat) = app.get_webview_window(&label(profile.id)) {
+                let _ = place(app, &cat, None, profile.size_percent, true);
+            }
         }
     }
 
@@ -374,17 +409,23 @@ mod windows {
         }
     }
 
-    fn sync_profile(app: &AppHandle, p: &Profile) -> tauri::Result<()> {
+    fn sync_profile(app: &AppHandle, p: &Profile, resize: bool) -> tauri::Result<()> {
         let name = label(p.id);
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
             return Ok(());
         }
         let should_show = p.visible && crate::is_pet_visible(app);
+        let (width, height) = companion_dimensions(p.size_percent);
         if let Some(cat) = app.get_webview_window(&name) {
+            if resize {
+                let position = cat.outer_position().ok().map(|pos| (pos.x, pos.y));
+                cat.set_size(LogicalSize::new(width, height))?;
+                place(app, &cat, position.or(p.position), p.size_percent, false)?;
+            }
             cat.emit_to(
                 EventTarget::window(cat.label()),
                 SKIN,
-                builtin_skin(&p.skin),
+                companion_skin(&crate::cats::all_cats(), &p.skin),
             )?;
             return visible(&cat, should_show);
         }
@@ -393,7 +434,7 @@ mod windows {
         }
         let cat = WebviewWindowBuilder::new(app, name, WebviewUrl::App("second-cat.html".into()))
             .title("KuroCat Companion")
-            .inner_size(260.0, 274.0)
+            .inner_size(width, height)
             .resizable(false)
             .decorations(false)
             .transparent(true)
@@ -404,7 +445,7 @@ mod windows {
             .additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .build()?;
         let finish = || -> tauri::Result<()> {
-            place(app, &cat, p.position, false)?;
+            place(app, &cat, p.position, p.size_percent, false)?;
             let id = p.id;
             if let Ok(pos) = cat.outer_position() {
                 remember_position(id, (pos.x, pos.y));
@@ -438,7 +479,7 @@ mod windows {
             {
                 let _serial = RECONCILING.lock().unwrap();
                 for p in profiles() {
-                    if let Err(err) = sync_profile(&app, &p) {
+                    if let Err(err) = sync_profile(&app, &p, false) {
                         eprintln!("[kurocat] companion {} could not be restored: {err}", p.id);
                     }
                 }
@@ -475,6 +516,7 @@ mod windows {
         id: Option<u32>,
         skin: Option<String>,
         visible: Option<bool>,
+        size_percent: Option<u16>,
     ) -> Result<Vec<Profile>, String> {
         let _serial = RECONCILING
             .try_lock()
@@ -487,7 +529,7 @@ mod windows {
             let mut next = store.profiles.clone();
             let (id, remove) = match action {
                 "add" => (
-                    next.add(checked_skin(skin.unwrap_or_else(|| "ragdoll".into()))?)?,
+                    next.add(checked_skin(skin.unwrap_or_else(|| DEFAULT_SKIN.into()))?)?,
                     false,
                 ),
                 "set" | "remove" => {
@@ -506,6 +548,9 @@ mod windows {
                         if let Some(value) = visible {
                             next.cats[index].visible = value;
                         }
+                        if let Some(value) = size_percent {
+                            next.cats[index].size_percent = normalize_size_percent(value);
+                        }
                     }
                     (id, action == "remove")
                 }
@@ -523,16 +568,32 @@ mod windows {
             }
         }
         if let Some(p) = changed {
-            sync_profile(app, &p).map_err(|e| e.to_string())?;
+            sync_profile(app, &p, size_percent.is_some()).map_err(|e| e.to_string())?;
         }
         Ok(profiles())
     }
 
+    pub(super) fn refresh_skins(app: &AppHandle) {
+        if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+            return;
+        }
+        let catalog = crate::cats::all_cats();
+        for profile in profiles() {
+            if let Some(cat) = app.get_webview_window(&label(profile.id)) {
+                let _ = cat.emit_to(
+                    EventTarget::window(cat.label()),
+                    SKIN,
+                    companion_skin(&catalog, &profile.skin),
+                );
+            }
+        }
+    }
+
     fn checked_skin(skin: String) -> Result<String, String> {
-        if builtin_skin(&skin).is_some() {
+        if crate::cats::all_cats().iter().any(|candidate| candidate.id == skin) {
             Ok(skin)
         } else {
-            Err("Unknown built-in companion skin.".into())
+            Err("The selected skin is not in the KuroCat skin library.".into())
         }
     }
 }
@@ -568,6 +629,13 @@ pub(crate) fn apply_settings(_app: &AppHandle) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn refresh_skins(app: &AppHandle) {
+    if supported() {
+        windows::refresh_skins(app);
+    }
+}
+
 #[tauri::command]
 pub(crate) fn get_companion_profiles(caller: tauri::WebviewWindow) -> Vec<Profile> {
     #[cfg(windows)]
@@ -585,7 +653,8 @@ pub(crate) fn get_companion_skin(
     #[cfg(windows)]
     if supported() {
         let id = windows::id_from_window(&caller)?;
-        return builtin_skin(&windows::profiles().into_iter().find(|p| p.id == id)?.skin);
+        let profile = windows::profiles().into_iter().find(|p| p.id == id)?;
+        return companion_skin(&crate::cats::all_cats(), &profile.skin).cloned();
     }
     let _ = caller;
     None
@@ -599,12 +668,13 @@ pub(crate) async fn change_companion(
     id: Option<u32>,
     skin: Option<String>,
     visible: Option<bool>,
+    size_percent: Option<u16>,
 ) -> Result<Vec<Profile>, String> {
     #[cfg(windows)]
     if caller.label() == "menu" && supported() {
-        return windows::change(&app, &action, id, skin, visible);
+        return windows::change(&app, &action, id, skin, visible, size_percent);
     }
-    let _ = (app, caller, action, id, skin, visible);
+    let _ = (app, caller, action, id, skin, visible, size_percent);
     Err("Companion management requires the Windows 10/11 settings menu.".into())
 }
 
@@ -697,14 +767,46 @@ mod tests {
         assert_eq!(p.add("black".into()).unwrap(), 4);
     }
     #[test]
-    fn invalid_skin_and_duplicate_saved_ids_are_normalized() {
+    fn duplicate_saved_ids_are_normalized_without_losing_missing_skin_id() {
         let mut p = Profiles::default();
         p.add("gone".into()).unwrap();
         p.cats.push(p.cats[0].clone());
         p.next_id = 0;
-        p.normalize(|id| id == "ragdoll");
+        p.normalize();
         assert_eq!(p.cats.len(), 1);
-        assert_eq!(p.cats[0].skin, "ragdoll");
+        assert_eq!(p.cats[0].skin, "gone");
         assert_eq!(p.add("ragdoll".into()).unwrap(), 2);
     }
+
+    #[test]
+    fn independent_custom_skins_survive_missing_catalog_entry_and_reimport() {
+        let mut profiles = Profiles::default();
+        let a = profiles.add("custom-a".into()).unwrap();
+        let b = profiles.add("custom-b".into()).unwrap();
+        let stored = serde_json::to_string(&profiles).unwrap();
+        let mut loaded: Profiles = serde_json::from_str(&stored).unwrap();
+        loaded.normalize();
+        let fallback = [(DEFAULT_SKIN, "default"), ("custom-b", "B")];
+        let reimported = [(DEFAULT_SKIN, "default"), ("custom-a", "edited A"), ("custom-b", "B")];
+        assert_eq!(loaded.cats[0].id, a);
+        assert_eq!(loaded.cats[1].id, b);
+        assert_eq!(resolve_skin(&fallback, &loaded.cats[0].skin, |entry| entry.0).unwrap().1, "default");
+        assert_eq!(resolve_skin(&fallback, &loaded.cats[1].skin, |entry| entry.0).unwrap().1, "B");
+        assert_eq!(resolve_skin(&reimported, &loaded.cats[0].skin, |entry| entry.0).unwrap().1, "edited A");
+    }
+
+    #[test]
+    fn old_profiles_default_to_full_size_and_new_sizes_round_trip_independently() {
+        let json = r#"{"nextId":2,"cats":[{"id":1,"skin":"black","visible":true,"position":[9,10]},{"id":2,"skin":"custom-a","visible":false,"position":null,"sizePercent":125}]}"#;
+        let mut profiles: Profiles = serde_json::from_str(json).unwrap();
+        profiles.normalize();
+        assert_eq!(profiles.cats[0].size_percent, 100);
+        assert_eq!(profiles.cats[1].size_percent, 125);
+        assert_eq!(companion_dimensions(200), (390.0, 411.0));
+        assert_eq!(companion_dimensions(0), (130.0, 137.0));
+        profiles.cats[0].size_percent = 75;
+        let loaded: Profiles = serde_json::from_str(&serde_json::to_string(&profiles).unwrap()).unwrap();
+        assert_eq!(loaded.cats, profiles.cats);
+    }
+
 }

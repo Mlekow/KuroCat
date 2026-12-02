@@ -635,6 +635,7 @@ interface CompanionProfile {
   id: number;
   skin: string;
   visible: boolean;
+  sizePercent: number;
 }
 
 let companionProfiles: CompanionProfile[] = [];
@@ -668,12 +669,20 @@ function renderCompanionManager(): void {
     select.id = name.htmlFor;
     select.className = 'lang-select';
     select.disabled = companionsBusy;
+    const selectedId = profile?.skin ?? settings.catBreed;
+    if (profile && !catList.some((skin) => skin.id === selectedId)) {
+      const missing = document.createElement('option');
+      missing.value = selectedId;
+      missing.textContent = t('menu.companion_skin_missing', { id: selectedId });
+      missing.disabled = true;
+      missing.selected = true;
+      select.append(missing);
+    }
     for (const skin of catList) {
-      if (profile && !skin.builtin) continue;
       const option = document.createElement('option');
       option.value = skin.id;
       option.textContent = localizeBreedName(skin.id, skin.name, skin.builtin);
-      option.selected = skin.id === (profile?.skin ?? settings.catBreed);
+      option.selected = skin.id === selectedId;
       select.append(option);
     }
     select.addEventListener('change', () => {
@@ -682,6 +691,23 @@ function renderCompanionManager(): void {
     });
     controls.append(select);
     if (profile) {
+      const size = document.createElement('select');
+      size.className = 'lang-select';
+      size.id = `companion-size-${profile.id}`;
+      size.disabled = companionsBusy;
+      size.setAttribute('aria-label', t('menu.companion_size'));
+      const current = profile.sizePercent ?? 100;
+      for (const percent of [...new Set([50, 75, 100, 125, 150, current])].sort((a, b) => a - b)) {
+        const option = document.createElement('option');
+        option.value = String(percent);
+        option.textContent = t('menu.companion_size_percent', { percent });
+        option.selected = percent === current;
+        size.append(option);
+      }
+      size.addEventListener('change', () => void changeCompanions({
+        action: 'set', id: profile.id, sizePercent: Number(size.value),
+      }));
+      controls.append(size);
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.disabled = companionsBusy;
@@ -704,7 +730,7 @@ function renderCompanionManager(): void {
 }
 
 async function changeCompanions(
-  command: { action: 'add' | 'set' | 'remove'; id?: number; skin?: string; visible?: boolean },
+  command: { action: 'add' | 'set' | 'remove'; id?: number; skin?: string; visible?: boolean; sizePercent?: number },
 ): Promise<void> {
   if (companionsBusy || !companionsLoaded) return;
   companionsBusy = true;

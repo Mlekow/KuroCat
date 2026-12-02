@@ -4544,6 +4544,11 @@ pub fn reload_and_emit_all(app: &AppHandle) {
     }
 
     let _ = app.emit("kuro-cats", cats);
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || second_cat::refresh_skins(&handle));
+    }
     let _ = app.emit("kuro-settings", disk_settings);
 }
 
