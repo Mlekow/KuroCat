@@ -208,6 +208,11 @@ pub fn trackpad_suspended() -> bool {
     HOOKS_PAUSED.load(Ordering::Relaxed) || PASSWORD_PRIVACY_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+pub(crate) fn password_privacy_active() -> bool {
+    PASSWORD_PRIVACY_ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn set_password_privacy_active(active: bool) {
     PASSWORD_PRIVACY_ACTIVE.store(active, Ordering::SeqCst);
 }

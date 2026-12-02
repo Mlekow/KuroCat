@@ -453,10 +453,15 @@ function closeMenu(): void {
 }
 
 function updateScaleSliderVisual(scaleVal: number): void {
-  const pctNum = Math.round(Math.max(20, Math.min(150, scaleVal * 100)));
+  const minimum = menuCompanionId === null ? 20 : 50;
+  const pctNum = Math.round(Math.max(minimum, Math.min(150, scaleVal * 100)));
   if (scaleSliderEl) {
+    scaleSliderEl.min = String(minimum);
+    scaleSliderEl.step = menuCompanionId === null ? '1' : '25';
     scaleSliderEl.value = String(pctNum);
-    const fillPct = ((pctNum - 20) / (150 - 20)) * 100;
+    const fillPct = ((pctNum - minimum) / (150 - minimum)) * 100;
+    const tick = document.getElementById('scale-min-tick');
+    if (tick) tick.textContent = `${minimum}%`;
     scaleSliderEl.style.setProperty('--pct', `${fillPct.toFixed(1)}%`);
   }
   if (scaleValueEl) {
@@ -524,7 +529,7 @@ function renderBreedPills(): void {
     btnBreedCollapseEl.setAttribute('aria-expanded', breedCollapsed ? 'false' : 'true');
   }
 
-  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const activeCat = catList.find((c) => c.id === (activeMenuCompanion()?.skin ?? settings.catBreed)) ?? catList[0];
   if (breedActivePreviewEl) {
     breedActivePreviewEl.textContent = activeCat ? formatBreedPillLabel(activeCat) : '';
     breedActivePreviewEl.classList.toggle('hidden', !breedCollapsed || !activeCat);
@@ -561,7 +566,7 @@ function renderBreedPills(): void {
 
     const accent = cat.accentColor || (cat.id === 'ragdoll' ? '#7ac7ff' : '#c8f538');
     btn.style.setProperty('--pill-accent', accent);
-    const isActive = cat.id === settings.catBreed;
+    const isActive = cat.id === (activeMenuCompanion()?.skin ?? settings.catBreed);
     btn.classList.toggle('active', isActive);
     if (isActive) activeBtn = btn;
     breedPillsEl.appendChild(btn);
@@ -641,6 +646,33 @@ interface CompanionProfile {
 let companionProfiles: CompanionProfile[] = [];
 let companionsBusy = false;
 let companionsLoaded = false;
+let menuCompanionId: number | null = null;
+let menuOpenVersion = 0;
+const activeMenuCompanion = () => companionProfiles.find((p) => p.id === menuCompanionId);
+
+function setMenuScope(id: number | null): void {
+  menuCompanionId = id;
+  sliderDragging = false;
+  shouldScrollActiveBreed = true;
+}
+
+function renderMenuScope(): void {
+  const scope = document.getElementById('companion-menu-scope');
+  if (!scope) return;
+  scope.classList.toggle('hidden', menuCompanionId === null);
+  if (menuCompanionId !== null) {
+    const index = companionProfiles.findIndex((p) => p.id === menuCompanionId);
+    scope.textContent = index < 0 ? t('menu.companion_menu_unavailable')
+      : t('menu.companion_menu_scope', { number: index + 2 });
+  }
+  const visibility = document.getElementById('companion-menu-visibility');
+  if (visibility) {
+    visibility.textContent = t(menuCompanionId === null ? 'menu.toggle_pet_visible' : 'menu.companion_menu_visibility');
+  }
+  if (scaleSliderEl) scaleSliderEl.disabled = menuCompanionId !== null && (!activeMenuCompanion() || companionsBusy);
+  if (scaleValueEl) scaleValueEl.disabled = menuCompanionId !== null && (!activeMenuCompanion() || companionsBusy);
+}
+
 
 async function refreshCompanions(): Promise<void> {
   if (!petRuntimeStatus.companionsSupported) return;
@@ -745,14 +777,16 @@ async function changeCompanions(
     await refreshCompanions().catch(console.warn);
   } finally {
     companionsBusy = false;
-    renderCompanionManager();
+    syncUI();
   }
 }
 
 function syncPetRuntimeUI(): void {
-  setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
+  const companion = activeMenuCompanion();
+  setToggleSwitch('sw-pet-visible', (menuCompanionId === null ? petRuntimeStatus.visible : Boolean(companion?.visible)) && !petRuntimeStatus.pausedGuard);
   setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
   renderCompanionManager();
+  renderMenuScope();
 
   if (petStatusBannerEl) {
     const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
@@ -938,7 +972,7 @@ function syncUI(): void {
   }
 
   if (!sliderDragging) {
-    updateScaleSliderVisual(settings.scale);
+    updateScaleSliderVisual(menuCompanionId === null ? settings.scale : (activeMenuCompanion()?.sizePercent ?? 100) / 100);
   }
   if (!opacitySliderDragging) {
     updateOpacitySliderVisual(settings.opacity);
@@ -1112,9 +1146,11 @@ function syncUI(): void {
   }
 
   const headerEl = document.getElementById('menu-header');
-  if (headerEl && activeCat) {
-    headerEl.textContent = formatHeaderCatName(activeCat);
-    headerEl.style.color = activeCat.accentColor || '#c8f538';
+  const headerCat = menuCompanionId === null ? activeCat
+    : catList.find((c) => c.id === activeMenuCompanion()?.skin) ?? catList.find((c) => c.id === 'ragdoll');
+  if (headerEl && headerCat) {
+    headerEl.textContent = formatHeaderCatName(headerCat);
+    headerEl.style.color = headerCat.accentColor || '#c8f538';
   }
 
   if (!updateBusy) {
@@ -1480,7 +1516,8 @@ async function bootstrap(): Promise<void> {
           nameTagDebounceTimer = null;
         }
         nameTagComposing = false;
-        void applySettingsPatch({ catBreed: breedAttr });
+        if (menuCompanionId === null) void applySettingsPatch({ catBreed: breedAttr });
+        else void changeCompanions({ action: 'set', id: menuCompanionId, skin: breedAttr });
         return;
       }
 
@@ -1532,6 +1569,11 @@ async function bootstrap(): Promise<void> {
             .catch(() => {});
           break;
         case 'toggle-pet-visible': {
+          if (menuCompanionId !== null) {
+            const profile = activeMenuCompanion();
+            if (profile) void changeCompanions({ action: 'set', id: profile.id, visible: !profile.visible });
+            break;
+          }
           const currentlyVisible = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
           void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', {
             visible: !currentlyVisible,
@@ -1827,6 +1869,7 @@ async function bootstrap(): Promise<void> {
   }
 
   let inTauri = true;
+  menuEl.inert = true;
   try {
     const [
       loadedSettings,
@@ -1837,6 +1880,7 @@ async function bootstrap(): Promise<void> {
       loadedAdmin,
       loadedRuntime,
       loadedDisplays,
+      loadedScope,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -1853,7 +1897,9 @@ async function bootstrap(): Promise<void> {
         selectedId: null,
         displays: [],
       })),
+      invoke<number | null>('get_menu_companion_id').catch(() => null),
     ]);
+    setMenuScope(loadedScope);
     settings = loadedSettings;
     adminStatus = loadedAdmin;
     petRuntimeStatus = loadedRuntime;
@@ -2098,12 +2144,13 @@ async function bootstrap(): Promise<void> {
       sliderDragging = true;
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
       updateScaleSliderVisual(nextScale);
-      void invoke('preview_scale', { scale: nextScale }).catch(() => {});
+      if (menuCompanionId === null) void invoke('preview_scale', { scale: nextScale }).catch(() => {});
     });
     const commitSliderScale = () => {
       sliderDragging = false;
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
-      void applySettingsPatch({ scale: nextScale });
+      if (menuCompanionId === null) void applySettingsPatch({ scale: nextScale });
+      else void changeCompanions({ action: 'set', id: menuCompanionId, sizePercent: Math.round(nextScale * 100) });
     };
     scaleSliderEl.addEventListener('change', commitSliderScale);
     scaleSliderEl.addEventListener('pointerup', () => {
@@ -2116,7 +2163,8 @@ async function bootstrap(): Promise<void> {
       e.stopPropagation();
       sliderDragging = false;
       updateScaleSliderVisual(1.0);
-      void applySettingsPatch({ scale: 1.0 });
+      if (menuCompanionId === null) void applySettingsPatch({ scale: 1.0 });
+      else void changeCompanions({ action: 'set', id: menuCompanionId, sizePercent: 100 });
     });
   }
 
@@ -2187,7 +2235,7 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  if (!inTauri) return;
+  if (!inTauri) { menuEl.inert = false; return; }
 
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevWinDisplayId = settings.windowsDisplayId ?? null;
@@ -2259,7 +2307,10 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen('kuro-menu-opened', async () => {
+  const refreshMenuOnOpen = async (id: number | null) => {
+    const version = ++menuOpenVersion;
+    setMenuScope(id);
+    menuEl.inert = true;
     try {
       const [
         latestSettings,
@@ -2269,6 +2320,7 @@ async function bootstrap(): Promise<void> {
         hkStatus,
         latestRuntime,
         latestDisplays,
+        latestCompanions,
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
@@ -2279,7 +2331,12 @@ async function bootstrap(): Promise<void> {
         invoke<DisplaySelectorState>('get_display_selector_state').catch(
           () => displaySelectorState,
         ),
+        petRuntimeStatus.companionsSupported
+          ? invoke<CompanionProfile[]>('get_companion_profiles').catch(() => companionProfiles)
+          : Promise.resolve(companionProfiles),
       ]);
+      if (version !== menuOpenVersion) return;
+      companionProfiles = latestCompanions;
       settings = latestSettings;
       petRuntimeStatus = latestRuntime;
       displaySelectorState = latestDisplays;
@@ -2304,8 +2361,18 @@ async function bootstrap(): Promise<void> {
       syncUI();
       renderFooterUpdateState();
       if (tabBodyEl) tabBodyEl.scrollTop = 0;
-    } catch {}
-  });
+    } catch (error) {
+      console.warn('Could not refresh the cat menu:', error);
+      syncUI();
+    } finally {
+      if (version === menuOpenVersion) menuEl.inert = false;
+    }
+  };
+  await listen<number | null>('kuro-menu-opened', (ev) => { void refreshMenuOnOpen(ev.payload ?? null); });
+  // The initial open event can arrive before listeners in a newly created WebView.
+  const beforeScopeRead = menuOpenVersion;
+  const currentScope = await invoke<number | null>('get_menu_companion_id').catch(() => menuCompanionId);
+  if (menuOpenVersion === beforeScopeRead) await refreshMenuOnOpen(currentScope);
 }
 
 void bootstrap();

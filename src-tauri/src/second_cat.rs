@@ -1,6 +1,8 @@
 // Passive desktop companions; the main pet retains the app's input hooks.
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
+#[cfg(windows)]
+use tauri::Manager;
 
 #[cfg(any(windows, test))]
 const MAX_COMPANIONS: usize = 3;
@@ -264,6 +266,10 @@ mod windows {
 
     fn label(id: u32) -> String {
         format!("{PREFIX}{id}")
+    }
+
+    pub(super) fn is_shutting_down() -> bool {
+        APP_SHUTTING_DOWN.load(Ordering::Acquire)
     }
 
     pub(super) fn id_from_window(window: &WebviewWindow) -> Option<u32> {
@@ -633,6 +639,105 @@ pub(crate) fn apply_settings(_app: &AppHandle) {
 pub(crate) fn refresh_skins(app: &AppHandle) {
     if supported() {
         windows::refresh_skins(app);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Interaction {
+    pub(crate) id: u32,
+    pub(crate) locked: bool,
+    show_key_bubbles: bool,
+    privacy: bool,
+}
+
+#[tauri::command]
+pub(crate) fn get_companion_interaction(app: AppHandle, caller: tauri::WebviewWindow) -> Option<Interaction> {
+    #[cfg(windows)]
+    if supported() {
+        let id = windows::id_from_window(&caller)?;
+        let profile = windows::profiles().into_iter().find(|p| p.id == id)?;
+        // A hidden profile still needs a snapshot so it can be shown later without reloading.
+        let state = app.state::<crate::AppState>();
+        let settings = state.settings.lock().ok()?;
+        return Some(Interaction {
+            id: profile.id,
+            locked: settings.click_through_locked,
+            show_key_bubbles: settings.show_key_bubbles,
+            privacy: crate::input_hook::password_privacy_active(),
+        });
+    }
+    let _ = (app, caller);
+    None
+}
+
+// The main pet has its own drag state and docking logic. Do not write either from a companion.
+#[cfg(windows)]
+fn drag_companion(app: AppHandle, cat: tauri::WebviewWindow) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, IsWindowVisible, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    static DRAGGING: AtomicBool = AtomicBool::new(false);
+    struct ResetDrag;
+    impl Drop for ResetDrag {
+        fn drop(&mut self) { DRAGGING.store(false, Ordering::Release); }
+    }
+
+    let interaction = get_companion_interaction(app.clone(), cat.clone())
+        .ok_or("No companion to drag.")?;
+    if interaction.locked || !cat.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+    if DRAGGING.swap(true, Ordering::AcqRel) { return Ok(()); }
+    let _reset = ResetDrag;
+    let hwnd = cat.hwnd().map_err(|err| err.to_string())?.0 as HWND;
+    let origin = cat.outer_position().map_err(|err| err.to_string())?;
+    let mut start = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut start) } == 0 { return Err("Could not read the cursor position.".into()); }
+    let began = Instant::now();
+    let mut last = (origin.x, origin.y);
+    while began.elapsed() < Duration::from_secs(60)
+        && crate::input_hook::win_async_primary_button_down()
+        && !windows::is_shutting_down()
+        && app.get_webview_window(cat.label()).is_some()
+        && unsafe { IsWindowVisible(hwnd) } != 0
+    {
+        if app.state::<crate::AppState>().settings.lock().map_or(true, |s| s.click_through_locked) {
+            break;
+        }
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) } == 0 { break; }
+        let next = (
+            origin.x.saturating_add(cursor.x.saturating_sub(start.x)),
+            origin.y.saturating_add(cursor.y.saturating_sub(start.y)),
+        );
+        if next != last {
+            // Use a regular move, not the Windows caption drag (which can snap or tile).
+            if unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), next.0, next.1, 0, 0,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER) } == 0 {
+                return Err("Could not move the companion window.".into());
+            }
+            last = next;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn start_companion_drag(app: AppHandle, caller: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || drag_companion(app, caller))
+        .await.map_err(|err| err.to_string())?;
+    #[cfg(not(windows))]
+    {
+        let _ = (app, caller);
+        Err("Companion drag requires Windows.".into())
     }
 }
 

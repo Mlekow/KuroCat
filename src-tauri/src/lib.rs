@@ -1098,6 +1098,7 @@ pub fn run_hook_cli(args: &[String]) {
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
     pub menu_open: Arc<AtomicBool>,
+    menu_companion: std::sync::atomic::AtomicU32,
     pub menu_anchor_tray: Arc<AtomicBool>,
     tail_picker_bounds: Arc<Mutex<Option<TailPickerBounds>>>,
     pub menu_creating: Arc<AtomicBool>,
@@ -1987,6 +1988,12 @@ fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32)
 
 fn side_menu_geometry(app: &AppHandle) -> Option<(i32, i32, f64, f64, u32, u32)> {
     let (pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
+    Some(side_menu_geometry_for_rect(pet_rect, work_area, sf))
+}
+
+fn side_menu_geometry_for_rect(
+    pet_rect: (i32, i32, i32, i32), work_area: (i32, i32, i32, i32), sf: f64,
+) -> (i32, i32, f64, f64, u32, u32) {
     let mon_logical_h = work_area.3 as f64 / sf.max(0.5);
     let menu_logical_h = (mon_logical_h - 24.0).clamp(360.0, 608.0);
     let mw = (SIDE_MENU_LOGICAL_W * sf).round() as i32;
@@ -1994,14 +2001,14 @@ fn side_menu_geometry(app: &AppHandle) -> Option<(i32, i32, f64, f64, u32, u32)>
     let gap = (10.0 * sf).round() as i32;
     let pad = (10.0 * sf).round() as i32;
     let (mx, my) = compute_side_menu_pos(pet_rect, work_area, (mw, mh), gap, pad);
-    Some((
+    (
         mx,
         my,
         SIDE_MENU_LOGICAL_W,
         menu_logical_h,
         mw.max(1) as u32,
         mh.max(1) as u32,
-    ))
+    )
 }
 
 /// Computes the AppKit Y-up logical-point frame `(ox, oy, mw, mh)` for the floating menu
@@ -2157,7 +2164,8 @@ fn tray_menu_geometry(
 }
 
 fn reposition_context_menu_if_open(app: &AppHandle) {
-    if app.state::<AppState>().menu_anchor_tray.load(Ordering::Acquire) {
+    let state = app.state::<AppState>();
+    if state.menu_anchor_tray.load(Ordering::Acquire) || state.menu_companion.load(Ordering::Acquire) != 0 {
         return;
     }
     let Some(menu_win) = app.get_webview_window("menu") else {
@@ -2260,7 +2268,7 @@ pub(crate) async fn open_context_menu_from_tray(app: AppHandle) -> Result<(), St
             None
         }
     };
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 /// Toggles the floating `menu.html` panel anchored directly at the taskbar/tray icon click
@@ -2283,17 +2291,38 @@ pub(crate) async fn toggle_context_menu_from_tray(
             return Ok(());
         }
     }
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 #[tauri::command]
 async fn open_context_menu(app: AppHandle) -> Result<(), String> {
-    open_context_menu_with_anchor(app, None).await
+    open_context_menu_with_anchor(app, None, None).await
+}
+
+#[tauri::command]
+async fn open_companion_context_menu(app: AppHandle, caller: tauri::WebviewWindow) -> Result<(), String> {
+    if !caller.is_visible().unwrap_or(false) {
+        return Err("This companion is not visible.".into());
+    }
+    let interaction = second_cat::get_companion_interaction(app.clone(), caller.clone())
+        .ok_or("No visible companion for this menu.")?;
+    if interaction.locked {
+        return Err("Mouse click-through is locked.".into());
+    }
+    open_context_menu_with_anchor(app, None, Some((interaction.id, caller))).await
+}
+
+#[tauri::command]
+fn get_menu_companion_id(app: AppHandle, caller: tauri::WebviewWindow) -> Option<u32> {
+    if caller.label() != "menu" { return None; }
+    let id = app.state::<AppState>().menu_companion.load(Ordering::Acquire);
+    (id != 0).then_some(id)
 }
 
 async fn open_context_menu_with_anchor(
     app: AppHandle,
     tray_anchor: Option<(i32, i32)>,
+    companion: Option<(u32, tauri::WebviewWindow)>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let geom = match tray_anchor {
@@ -2304,6 +2333,29 @@ async fn open_context_menu_with_anchor(
     let geom = match tray_anchor {
         Some(anchor) => tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app)),
         None => side_menu_geometry(&app),
+    };
+    #[cfg(windows)]
+    let geom = if let Some((_, cat)) = &companion {
+        let pos = cat.outer_position().map_err(|e| e.to_string())?;
+        let size = cat.outer_size().map_err(|e| e.to_string())?;
+        let monitor = cat.current_monitor().ok().flatten()
+            .or_else(|| cat.primary_monitor().ok().flatten())
+            .ok_or("No monitor for this companion.")?;
+        let work = monitor.work_area();
+        let area = if work.size.width > 0 && work.size.height > 0 {
+            (work.position.x, work.position.y, work.size.width as i32, work.size.height as i32)
+        } else {
+            let p = monitor.position();
+            let size = monitor.size();
+            (p.x, p.y, size.width as i32, size.height as i32)
+        };
+        Some(side_menu_geometry_for_rect(
+            (pos.x, pos.y, size.width as i32, size.height as i32),
+            area,
+            monitor.scale_factor(),
+        ))
+    } else {
+        geom
     };
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let Some((mx, my, lw, lh, phys_w, phys_h)) = geom else {
@@ -2437,10 +2489,12 @@ async fn open_context_menu_with_anchor(
 
     let state = app.state::<AppState>();
     *state.menu_opened_at.lock().unwrap() = Instant::now();
+    state.menu_companion.store(companion.as_ref().map_or(0, |(id, _)| *id), Ordering::Release);
     state
         .menu_anchor_tray
         .store(tray_anchor.is_some(), Ordering::Release);
     state.menu_open.store(true, Ordering::Release);
+    let _ = app.emit("kuro-menu-opened", companion.as_ref().map(|(id, _)| *id));
 
     #[cfg(target_os = "macos")]
     {
@@ -2452,7 +2506,7 @@ async fn open_context_menu_with_anchor(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if tray_anchor.is_some() {
+        if tray_anchor.is_some() || companion.is_some() {
             // Move to target monitor first so mixed-DPI monitors apply the right scale factor,
             // then apply exact physical size and re-pin position cleanly above the taskbar.
             let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
@@ -2475,7 +2529,6 @@ async fn open_context_menu_with_anchor(
             });
         }
     }
-    let _ = app.emit("kuro-menu-opened", ());
     Ok(())
 }
 
@@ -8875,6 +8928,7 @@ pub fn run() {
         .manage(AppState {
             settings: settings_arc,
             menu_open,
+            menu_companion: std::sync::atomic::AtomicU32::new(0),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
             tail_picker_bounds: Arc::new(Mutex::new(None)),
             menu_creating,
@@ -9298,6 +9352,10 @@ pub fn run() {
             update_settings,
             set_autostart_mode,
             open_context_menu,
+            open_companion_context_menu,
+            get_menu_companion_id,
+            second_cat::get_companion_interaction,
+            second_cat::start_companion_drag,
             close_context_menu,
             get_pet_runtime_status,
             second_cat::get_companion_profiles,

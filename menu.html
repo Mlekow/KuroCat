@@ -6,7 +6,8 @@
     <title>KuroCat Menu</title>
   </head>
   <body class="menu-window-body">
-    <div id="context-menu" class="context-menu floating-side-menu tab-menu-layout scheme-a-menu">
+    <div id="context-menu" inert class="context-menu floating-side-menu tab-menu-layout scheme-a-menu">
+      <div id="companion-menu-scope" class="hidden" role="status" style="padding: 4px 12px; font-size: 11px; color: inherit"></div>
       <!-- Top Bar -->
       <div class="menu-header-row">
         <div class="menu-header" id="menu-header">🐈‍⬛ KuroCat 小黑猫</div>
@@ -176,7 +177,7 @@
                 value="100"
               />
               <div class="scale-ticks">
-                <span>20%</span>
+                <span id="scale-min-tick">20%</span>
                 <span class="scale-tick-mid">100%</span>
                 <span>150%</span>
               </div>
@@ -703,7 +704,7 @@
             </div>
 
             <button class="toggle-row" data-action="toggle-pet-visible" type="button" role="switch" aria-checked="true" id="sw-pet-visible">
-              <span class="toggle-label" data-i18n="menu.toggle_pet_visible">显示桌面小猫</span>
+              <span class="toggle-label" id="companion-menu-visibility" data-i18n="menu.toggle_pet_visible">显示桌面小猫</span>
               <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
             </button>
 

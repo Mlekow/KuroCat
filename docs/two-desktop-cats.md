@@ -21,11 +21,18 @@ the local `companions-v1.json` next to the main settings. Each companion also
 saves its own size (50%, 75%, 100%, 125% or 150%). Older profiles start at 100%. A reopened app
 restores visible companions. A removed monitor falls back to the visible
 work area. Global hide/pause and click-through still apply to all cats.
+Right-click a companion to open the full settings menu beside that cat.
+The selected cat’s skin, size and visibility apply to that cat only; the
+scope banner explains that other controls still apply to the main pet or
+the app. Quick clicks pet the cat; a 6 logical-pixel move or a 320 ms hold
+starts a drag. Dragging honors the app’s click-through lock.
+
 Companions share the original pet’s keyboard and mouse feed for local visual
 reactions. They track the cursor relative to their own window, including when
-the pointer is outside it. They install no additional input hook, show no
-typed text bubbles, do not play duplicate input sounds, and stay out of the
-Agent and OBS feeds. Hidden cats do not animate from desktop input.
+the pointer is outside it. They install no additional input hook, do not play duplicate input sounds,
+and stay out of the Agent and OBS feeds. They honor the shared key-bubble
+setting and suppress key animations and bubbles when hidden or when password
+privacy is active. Bubbles are transient local key labels, not input history.
 
 Exit upstream KuroCat before a developer test; the fork shares its app
 identity, instance lock and settings. Test in a fresh Windows user/VM
@@ -55,5 +62,10 @@ npm run tauri:dev
    pointer independently. Enter global pause, then resume; no key gets stuck.
    Resize one companion and confirm the other and the main cat do not change.
    After a tray restart, confirm both companion sizes were restored.
-6. Start with no companion settings: only the original launches and its
+6. Open the menu by right-clicking a companion. Switch its skin, size and
+   visibility and confirm the main cat stays unchanged; open via the tray
+   to confirm the menu resets to the main cat. Click, hold, and cross
+   monitors while dragging only one companion. Toggle keyboard bubbles and
+   verify password privacy clears existing bubbles and suppresses new ones.
+7. Start with no companion settings: only the original launches and its
    existing appearance/position still work.

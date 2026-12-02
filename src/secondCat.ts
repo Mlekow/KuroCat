@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { bindCompanionGesture } from './companionGesture';
 import { KuroCatEngine } from './catEngine';
 import type { CatSkinConfig } from './catSkins';
 
@@ -8,7 +9,7 @@ const canvas = document.querySelector<HTMLCanvasElement>('#second-cat')!;
 const cat = new KuroCatEngine(canvas);
 cat.setCatAppearance('ragdoll');
 cat.setFpsCap(30);
-// Visual reactions only: never show typed characters or start another input hook.
+// Stay fail-closed until the shared bubble and privacy settings are loaded.
 cat.showKeyBubbles = false;
 cat.setEyeGazeMode('window');
 
@@ -26,7 +27,18 @@ async function connect(): Promise<void> {
   let visible: boolean | undefined;
   let ready = false;
   let closed = false;
-  let privacy = false;
+  let privacy = true;
+  let locked = true;
+  let privacyVersion = 0;
+  let settingsVersion = 0;
+  let dragging = false;
+  let dragGeneration = 0;
+  const endDrag = () => {
+    if (!dragging) return;
+    ++dragGeneration;
+    dragging = false;
+    cat.setDragging(false);
+  };
   let position: { x: number; y: number } | undefined;
   let extent: { width: number; height: number } | undefined;
   let pointer: { x: number; y: number } | undefined;
@@ -69,6 +81,8 @@ async function connect(): Promise<void> {
       refreshBounds();
     } else {
       pointer = undefined;
+      cancelGesture();
+      endDrag();
       cat.setPrivacyMode(true); // Also clears held keys when the window is hidden.
       clearButtons();
       cat.stop();
@@ -78,21 +92,47 @@ async function connect(): Promise<void> {
     if (skin) cat.setCatAppearance(skin.id, skin);
   };
 
-  window.addEventListener('pagehide', () => { closed = true; cat.stop(); });
-  canvas.addEventListener('mousedown', (event) => {
-    if (event.button !== 0 || !cat.hitTestCatZoneAtClientPoint(event.clientX, event.clientY)) return;
+  const interactable = () => active() && !locked;
+  const cancelGesture = bindCompanionGesture(canvas, {
+    canStart: (x, y) => interactable() && !dragging && Boolean(cat.hitTestCatZoneAtClientPoint(x, y)),
+    canContinue: interactable,
+    tap: (x, y) => { cat.onCatTapAtClientPoint(x, y); },
+    drag: () => {
+      dragging = true;
+      cat.setDragging(true);
+      const generation = ++dragGeneration;
+      void invoke('start_companion_drag').catch(console.warn).finally(() => {
+        if (generation === dragGeneration) endDrag();
+      });
+    },
+  });
+  window.addEventListener('pointermove', (event) => { if ((event.buttons & 1) === 0) endDrag(); });
+  window.addEventListener('pointerup', (event) => { if (event.button === 0) endDrag(); });
+  window.addEventListener('pagehide', () => { closed = true; cancelGesture(); endDrag(); cat.stop(); });
+  canvas.addEventListener('contextmenu', (event) => {
     event.preventDefault();
-    void win.startDragging().catch(console.warn);
+    if (!interactable() || dragging ||
+        !cat.hitTestCatZoneAtClientPoint(event.clientX, event.clientY)) return;
+    cancelGesture();
+    void invoke('open_companion_context_menu').catch(console.warn);
   });
 
   await Promise.all([
     listen<boolean>('kuro-privacy', ({ payload }) => {
+      ++privacyVersion;
       privacy = payload;
       if (!active()) return;
       cat.setPrivacyMode(privacy);
-      if (privacy) { pointer = undefined; clearButtons(); }
+      if (privacy) { pointer = undefined; clearButtons(); endDrag(); }
+    }),
+    listen<{ showKeyBubbles: boolean; clickThroughLocked: boolean }>('kuro-settings', ({ payload }) => {
+      ++settingsVersion;
+      cat.showKeyBubbles = payload.showKeyBubbles === true;
+      locked = payload.clickThroughLocked === true;
+      if (locked) { cancelGesture(); endDrag(); }
     }),
     listen<VisualInput>('kuro-input', ({ payload: p }) => {
+      if (p.kind === 'mouseUp' && p.button === 'left') endDrag();
       if (!active() || privacy) return;
       switch (p.kind) {
         case 'keyDown': cat.onKeyDown(p.vk, p.repeat); break;
@@ -121,10 +161,18 @@ async function connect(): Promise<void> {
       syncVisibility();
     }),
   ]);
-  const [skin, initialVisibility] = await Promise.all([
+  const pv = privacyVersion;
+  const sv = settingsVersion;
+  const [skin, initialVisibility, interaction] = await Promise.all([
     invoke<CatSkinConfig | null>('get_companion_skin'),
     win.isVisible(),
+    invoke<{ showKeyBubbles: boolean; locked: boolean; privacy: boolean } | null>('get_companion_interaction'),
   ]);
+  if (interaction && pv === privacyVersion) privacy = interaction.privacy;
+  if (interaction && sv === settingsVersion) {
+    cat.showKeyBubbles = interaction.showKeyBubbles;
+    locked = interaction.locked;
+  }
   if (!hasSkinEvent) applySkin(skin);
   visible ??= initialVisibility;
   ready = true;
