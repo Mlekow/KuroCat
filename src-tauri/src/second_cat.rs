@@ -1,4 +1,4 @@
-// Passive desktop companions; the main pet retains the app's input hooks.
+// Companion windows share the main pet webview entry and desktop input hooks.
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 #[cfg(windows)]
@@ -16,6 +16,12 @@ pub(crate) struct Profile {
     position: Option<(i32, i32)>,
     #[serde(default = "default_size_percent")]
     size_percent: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyboard_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peek_edge: Option<String>,
 }
 
 fn default_size_percent() -> u16 {
@@ -24,13 +30,12 @@ fn default_size_percent() -> u16 {
 
 #[cfg(any(windows, test))]
 fn normalize_size_percent(value: u16) -> u16 {
-    value.clamp(50, 150)
+    value.clamp(20, 150)
 }
 
 #[cfg(any(windows, test))]
-fn companion_dimensions(percent: u16) -> (f64, f64) {
-    let factor = f64::from(normalize_size_percent(percent)) / 100.0;
-    (260.0 * factor, 274.0 * factor)
+fn companion_dimensions(layout: &str, percent: u16) -> (f64, f64) {
+    crate::window_dimensions(layout, f64::from(normalize_size_percent(percent)) / 100.0)
 }
 
 #[cfg(any(windows, test))]
@@ -44,7 +49,7 @@ struct Profiles {
 #[cfg(any(windows, test))]
 const DEFAULT_SKIN: &str = "ragdoll";
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn resolve_skin<'a, T>(
     catalog: &'a [T],
     id: &str,
@@ -54,14 +59,6 @@ fn resolve_skin<'a, T>(
         .iter()
         .find(|skin| skin_id(skin) == id)
         .or_else(|| catalog.iter().find(|skin| skin_id(skin) == DEFAULT_SKIN))
-}
-
-#[cfg(windows)]
-fn companion_skin<'a>(
-    skins: &'a [crate::cats::CatSkinConfig],
-    id: &str,
-) -> Option<&'a crate::cats::CatSkinConfig> {
-    resolve_skin(skins, id, |skin| &skin.id)
 }
 
 #[cfg(any(windows, test))]
@@ -96,6 +93,9 @@ impl Profiles {
             visible: true,
             position: None,
             size_percent: default_size_percent(),
+            keyboard_layout: None,
+            render_mode: None,
+            peek_edge: None,
         });
         Ok(id)
     }
@@ -240,7 +240,13 @@ mod windows {
 
     const PREFIX: &str = "companion-cat-";
     const VISIBILITY: &str = "kuro-companion-visibility";
-    const SKIN: &str = "kuro-companion-skin";
+    const PROFILE: &str = "kuro-companion-profile";
+
+    fn layout(app: &AppHandle, p: &Profile) -> String {
+        p.keyboard_layout.clone().unwrap_or_else(|| {
+            app.state::<AppState>().settings.lock().unwrap().keyboard_layout.clone()
+        })
+    }
 
     struct Store {
         profiles: Profiles,
@@ -262,6 +268,21 @@ mod windows {
 
     fn path() -> std::path::PathBuf {
         crate::config::app_data_dir().join("companions-v1.json")
+    }
+
+    pub(super) fn edge(app: &AppHandle, cat: &WebviewWindow, edge: &'static str, preview: bool) {
+        if !preview {
+            let mut store = STORE.lock().unwrap();
+            if let Some(p) = id_from_window(cat).and_then(|id| store.profiles.cats.iter_mut().find(|p| p.id == id)) {
+                let edge = (edge != "none").then(|| edge.to_string());
+                if p.peek_edge != edge {
+                    p.peek_edge = edge;
+                    store.dirty = true;
+                }
+            }
+        }
+        let _ = app.emit_to(EventTarget::window(cat.label()),
+            if preview { "kuro-companion-peek-preview" } else { "kuro-companion-peek-edge" }, edge);
     }
 
     fn label(id: u32) -> String {
@@ -300,7 +321,7 @@ mod windows {
         app: &AppHandle,
         cat: &WebviewWindow,
         saved: Option<(i32, i32)>,
-        size_percent: u16,
+        profile: &Profile,
         reflow: bool,
     ) -> tauri::Result<()> {
         let Some(main) = app.get_webview_window("main") else {
@@ -320,7 +341,7 @@ mod windows {
                     .position(|other| other.position() == m.position())
             })
             .unwrap_or(0);
-        let (width, height) = companion_dimensions(size_percent);
+        let (width, height) = companion_dimensions(&layout(app, profile), profile.size_percent);
         let areas: Vec<_> = monitors
             .iter()
             .map(|m| {
@@ -355,7 +376,15 @@ mod windows {
             .collect();
         let gap = (12.0 * monitors[near].scale_factor()).ceil() as i32;
         if let Some((x, y)) = target_position(saved, anchor, &areas, near, &occupied, gap) {
-            cat.set_position(PhysicalPosition::new(x, y))?;
+            let snapped = profile.peek_edge.as_deref().and_then(|edge| {
+                let (area, size) = areas.iter().find(|(area, _)| {
+                    i64::from(x) >= i64::from(area.x) && i64::from(x) < i64::from(area.x) + i64::from(area.w)
+                      && i64::from(y) >= i64::from(area.y) && i64::from(y) < i64::from(area.y) + i64::from(area.h)
+                }).copied().unwrap_or(areas[near]);
+                crate::compute_edge_peek_snap_pos(edge, y, size.0 as i32, size.1 as i32,
+                    area.x, area.y, area.w as i32, area.h as i32)
+            }).unwrap_or((x, y));
+            cat.set_position(PhysicalPosition::new(snapped.0, snapped.1))?;
         }
         Ok(())
     }
@@ -363,7 +392,7 @@ mod windows {
     pub(super) fn recover_offscreen(app: &AppHandle) {
         for profile in profiles() {
             if let Some(cat) = app.get_webview_window(&label(profile.id)) {
-                let _ = place(app, &cat, None, profile.size_percent, true);
+                let _ = place(app, &cat, None, &profile, true);
             }
         }
     }
@@ -385,23 +414,139 @@ mod windows {
         }
     }
 
-    pub(super) fn apply_settings(app: &AppHandle) {
-        let (locked, top, yield_fs) = {
+    fn configure_window(app: &AppHandle, cat: &WebviewWindow) {
+        let top = {
             let state = app.state::<AppState>();
             let s = state.settings.lock().unwrap();
-            (
-                s.click_through_locked,
-                s.always_on_top,
-                s.yield_on_fullscreen,
-            )
+            s.always_on_top && !s.yield_on_fullscreen
         };
-        for cat in app
-            .webview_windows()
-            .into_values()
-            .filter(|w| id_from_window(w).is_some())
-        {
-            let _ = cat.set_always_on_top(top && !yield_fs);
-            let _ = cat.set_ignore_cursor_events(locked);
+        let _ = cat.set_always_on_top(top);
+    }
+
+    pub(super) fn apply_settings(app: &AppHandle) {
+        if let Ok(_serial) = RECONCILING.try_lock() {
+            for p in profiles() {
+                if let Some(cat) = app.get_webview_window(&label(p.id)) {
+                    configure_window(app, &cat);
+                    let _ = sync_profile(app, &p, true, false);
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_cursor(app: &AppHandle, x: i32, y: i32, alt: bool) {
+        use std::collections::HashMap;
+        type CursorState = (i32, i32, u32, u32, i32, i32, bool, bool, bool);
+        static LAST: LazyLock<Mutex<HashMap<u32, CursorState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+        let current = profiles();
+        if current.is_empty() {
+            LAST.lock().unwrap().clear();
+            observe_pressed(app, None, x, y);
+            return;
+        }
+        let (global_layout, global_mode, locked) = {
+            let state = app.state::<AppState>();
+            let s = state.settings.lock().unwrap();
+            (s.keyboard_layout.clone(), s.render_mode.clone(), s.click_through_locked)
+        };
+        let mut last = LAST.lock().unwrap();
+        let mut pressed_target = None;
+        last.retain(|id, _| current.iter().any(|p| p.id == *id));
+        for p in current {
+            let Some(win) = app.get_webview_window(&label(p.id)) else { continue };
+            if !p.visible || !win.is_visible().unwrap_or(false) {
+                last.remove(&p.id);
+                continue;
+            }
+            let Some(rect) = window_rect(&win) else { continue };
+            let w = f64::from(rect.w.max(1));
+            let h = f64::from(rect.h.max(1));
+            let (mut rx, mut ry) = ((f64::from(x) - f64::from(rect.x))/w, (f64::from(y) - f64::from(rect.y))/h);
+            let raw = (rx, ry);
+            let layout = p.keyboard_layout.as_deref().unwrap_or(&global_layout);
+            let dpi = win.scale_factor().unwrap_or(1.0).max(0.1);
+            if p.render_mode.as_deref().unwrap_or(&global_mode) == "2d" || p.skin == "dafeiyu" {
+                let (bw, bh) = crate::base_dimensions(layout);
+                let scale = f64::from(p.size_percent) / 100.0;
+                let fx = (bw * scale * dpi / w).clamp(0.05, 1.0);
+                let fy = (bh * scale * dpi / h).clamp(0.05, 1.0);
+                (rx, ry) = ((rx - (1.0 - fx))/fx, (ry - (1.0 - fy))/fy);
+            }
+            let inside = (0.0..=1.0).contains(&rx) && (0.0..=1.0).contains(&ry);
+            let (hit, over_cat) = if let Some(edge) = &p.peek_edge {
+                crate::is_over_interactive_silhouette(raw.0, raw.1, layout, edge)
+            } else if inside {
+                crate::is_over_interactive_silhouette(rx, ry, layout, "none")
+            } else {
+                (false, false)
+            };
+            let effective_locked = locked && !alt;
+            let pressed = crate::input_hook::win_async_primary_button_down();
+            let was_interactive = last.get(&p.id).is_some_and(|s| !s.7);
+            let ignore = effective_locked || !(hit || (pressed && was_interactive));
+            if hit && !effective_locked {
+                use windows_sys::Win32::{
+                    Foundation::POINT,
+                    UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
+                };
+                let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+                if win.hwnd().is_ok_and(|hwnd| hwnd.0 as *mut std::ffi::c_void == root) {
+                    pressed_target = Some(win.clone());
+                }
+            }
+            let stamp = (x, y, rect.w, rect.h, rect.x, rect.y, alt, ignore, over_cat);
+            if last.get(&p.id) != Some(&stamp) {
+                if last.get(&p.id).is_none_or(|s| s.7 != ignore) {
+                    let _ = win.set_ignore_cursor_events(ignore);
+                }
+                last.insert(p.id, stamp);
+                let _ = win.emit_to(EventTarget::window(win.label()), "kuro-companion-cursor", crate::WindowCursorInfo {
+                    rel_x: rx, rel_y: ry, inside_window: inside, over_cat: over_cat && !effective_locked, alt_override: alt,
+                });
+            }
+        }
+        drop(last);
+        observe_pressed(app, pressed_target, x, y);
+    }
+
+    // Same press qualification as the main window: never claim a press over an
+    // overlapping app, and fall back only if an unfocused WebView lost the DOM event.
+    fn observe_pressed(app: &AppHandle, target: Option<WebviewWindow>, x: i32, y: i32) {
+        type Origin = (WebviewWindow, i32, i32, std::time::Instant);
+        static PRESS: LazyLock<Mutex<(bool, Option<Origin>)>> = LazyLock::new(|| Mutex::new((false, None)));
+        let mut state = PRESS.lock().unwrap();
+        let down = crate::input_hook::win_async_primary_button_down() || crate::input_hook::win_hook_left_button_down();
+        if down && !state.0 {
+            state.1 = target.map(|win| (win, x, y, std::time::Instant::now()));
+        }
+        if super::COMPANION_DRAG_ACTIVE.load(Ordering::Acquire) {
+            state.1 = None;
+        }
+        state.0 = down;
+        let Some((win, px, py, began)) = state.1.as_ref() else { return; };
+        let dragged = (f64::from(x) - f64::from(*px)).hypot(f64::from(y) - f64::from(*py)) >= 6.0;
+        if down && dragged {
+            let (win, px, py, _) = state.1.take().unwrap();
+            if super::COMPANION_DRAG_ACTIVE.swap(true, Ordering::AcqRel) { return; }
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let guard = super::ReleaseCompanionDrag;
+                let _ = win.emit_to(EventTarget::window(win.label()), "kuro-companion-native-drag", true);
+                let result = super::drag_companion(app, win.clone(), Some((px, py)));
+                let _ = win.emit_to(EventTarget::window(win.label()), "kuro-companion-native-drag", false);
+                drop(guard);
+                if let Err(e) = result { eprintln!("[kurocat] fallback companion drag: {e}"); }
+            });
+        } else if !down {
+            if !dragged && began.elapsed() <= Duration::from_millis(320) {
+                if let (Ok(rect), Ok(dpi)) = (win.outer_position(), win.scale_factor()) {
+                    let client_x = f64::from(*px - rect.x) / dpi.max(0.1);
+                    let client_y = f64::from(*py - rect.y) / dpi.max(0.1);
+                    let _ = win.emit_to(EventTarget::window(win.label()), "kuro-companion-native-tap",
+                        serde_json::json!({ "clientX": client_x, "clientY": client_y }));
+                }
+            }
+            state.1 = None;
         }
     }
 
@@ -415,30 +560,46 @@ mod windows {
         }
     }
 
-    fn sync_profile(app: &AppHandle, p: &Profile, resize: bool) -> tauri::Result<()> {
+    fn emit_profile(cat: &WebviewWindow, p: &Profile) -> tauri::Result<()> {
+        cat.emit_to(EventTarget::window(cat.label()), PROFILE, p)
+    }
+
+    pub(super) fn preview_scale(app: &AppHandle, id: u32, scale: f64) -> Result<(), String> {
+        let p = profiles().into_iter().find(|p| p.id == id).ok_or("No companion to resize.")?;
+        let cat = app.get_webview_window(&label(p.id)).ok_or("Companion is hidden.")?;
+        cat.emit_to(EventTarget::window(cat.label()), "kuro-companion-scale-preview", scale)
+            .map_err(|e| e.to_string())
+    }
+
+    fn sync_profile(app: &AppHandle, p: &Profile, resize: bool, staged: bool) -> tauri::Result<()> {
         let name = label(p.id);
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
             return Ok(());
         }
-        let should_show = p.visible && crate::is_pet_visible(app);
-        let (width, height) = companion_dimensions(p.size_percent);
+        let should_show = !staged && p.visible && crate::is_pet_visible(app);
+        let (width, height) = companion_dimensions(&layout(app, p), p.size_percent);
         if let Some(cat) = app.get_webview_window(&name) {
             if resize {
-                let position = cat.outer_position().ok().map(|pos| (pos.x, pos.y));
-                cat.set_size(LogicalSize::new(width, height))?;
-                place(app, &cat, position.or(p.position), p.size_percent, false)?;
+                if let (Ok(pos), Ok(old), Ok(dpi)) =
+                    (cat.outer_position(), cat.outer_size(), cat.scale_factor())
+                {
+                    let new = ((width * dpi).round() as i32, (height * dpi).round() as i32);
+                    if (old.width as i32, old.height as i32) != new {
+                        let anchor = (pos.x + old.width as i32 - new.0, pos.y + old.height as i32 - new.1);
+                        cat.set_size(LogicalSize::new(width, height))?;
+                        place(app, &cat, Some(anchor), p, false)?;
+                    }
+                } else {
+                    cat.set_size(LogicalSize::new(width, height))?;
+                }
             }
-            cat.emit_to(
-                EventTarget::window(cat.label()),
-                SKIN,
-                companion_skin(&crate::cats::all_cats(), &p.skin),
-            )?;
+            emit_profile(&cat, p)?;
             return visible(&cat, should_show);
         }
         if !p.visible {
             return Ok(());
         }
-        let cat = WebviewWindowBuilder::new(app, name, WebviewUrl::App("second-cat.html".into()))
+        let cat = WebviewWindowBuilder::new(app, name, WebviewUrl::App("index.html".into()))
             .title("KuroCat Companion")
             .inner_size(width, height)
             .resizable(false)
@@ -451,7 +612,7 @@ mod windows {
             .additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .build()?;
         let finish = || -> tauri::Result<()> {
-            place(app, &cat, p.position, p.size_percent, false)?;
+            place(app, &cat, p.position, p, false)?;
             let id = p.id;
             if let Ok(pos) = cat.outer_position() {
                 remember_position(id, (pos.x, pos.y));
@@ -463,11 +624,11 @@ mod windows {
                     }
                 }
             });
-            apply_settings(app);
+            configure_window(app, &cat);
             if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
                 cat.destroy()
             } else {
-                visible(&cat, p.visible && crate::is_pet_visible(app))
+                visible(&cat, should_show)
             }
         };
         if let Err(err) = finish() {
@@ -485,7 +646,7 @@ mod windows {
             {
                 let _serial = RECONCILING.lock().unwrap();
                 for p in profiles() {
-                    if let Err(err) = sync_profile(&app, &p, false) {
+                    if let Err(err) = sync_profile(&app, &p, false, false) {
                         eprintln!("[kurocat] companion {} could not be restored: {err}", p.id);
                     }
                 }
@@ -516,81 +677,127 @@ mod windows {
         }
     }
 
+    fn publish(next: &Profiles, reset_position: Option<u32>) -> Result<(), String> {
+        let mut store = STORE.lock().unwrap();
+        let mut next = next.clone();
+        // Retain movements that arrived while the native window operation was running.
+        for p in &mut next.cats {
+            if Some(p.id) != reset_position {
+                if let Some(old) = store.profiles.cats.iter().find(|old| old.id == p.id) {
+                    p.position = old.position;
+                    p.peek_edge = old.peek_edge.clone();
+                }
+            }
+        }
+        save(&path(), &next).map_err(|e| format!("Could not save companion settings: {e}"))?;
+        store.profiles = next;
+        store.dirty = false;
+        Ok(())
+    }
+
     pub(super) fn change(
         app: &AppHandle,
         action: &str,
         id: Option<u32>,
         skin: Option<String>,
-        visible: Option<bool>,
+        visible_value: Option<bool>,
         size_percent: Option<u16>,
+        keyboard_layout: Option<String>,
+        render_mode: Option<String>,
     ) -> Result<Vec<Profile>, String> {
-        let _serial = RECONCILING
-            .try_lock()
-            .map_err(|_| "Companion windows are busy. Try again.")?;
+        let _serial = RECONCILING.try_lock().map_err(|_| "Companion windows are busy. Try again.")?;
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
             return Err("KuroCat is exiting.".into());
         }
-        let (changed, remove) = {
-            let mut store = STORE.lock().unwrap();
-            let mut next = store.profiles.clone();
-            let (id, remove) = match action {
-                "add" => (
-                    next.add(checked_skin(skin.unwrap_or_else(|| DEFAULT_SKIN.into()))?)?,
-                    false,
-                ),
-                "set" | "remove" => {
-                    let id = id.ok_or("A companion ID is required.")?;
-                    let index = next
-                        .cats
-                        .iter()
-                        .position(|p| p.id == id)
-                        .ok_or("This companion no longer exists.")?;
-                    if action == "remove" {
-                        next.cats.remove(index);
-                    } else {
-                        if let Some(skin) = skin {
-                            next.cats[index].skin = checked_skin(skin)?;
+        let previous = STORE.lock().unwrap().profiles.clone();
+        let mut next = previous.clone();
+        match action {
+            "add" => {
+                let id = next.add(checked_skin(skin.unwrap_or_else(|| DEFAULT_SKIN.into()))?)?;
+                let next = std::cell::RefCell::new(next);
+                // Stage the window hidden before consuming a persisted slot.
+                crate::companion_transaction::reconcile(
+                    || {
+                        let mut next = next.borrow_mut();
+                        let p = next.cats.last_mut().unwrap();
+                        sync_profile(app, p, false, true).map_err(|e| e.to_string())?;
+                        let cat = app.get_webview_window(&label(id)).ok_or("Companion window did not open.")?;
+                        p.position = cat.outer_position().ok().map(|pos| (pos.x, pos.y));
+                        Ok(())
+                    },
+                    || publish(&next.borrow(), None),
+                    || {
+                        let cat = app.get_webview_window(&label(id)).ok_or("Companion window did not open.")?;
+                        visible(&cat, crate::is_pet_visible(app)).map_err(|e| e.to_string())?;
+                        if let Some(p) = profiles().into_iter().find(|p| p.id == id) {
+                            emit_profile(&cat, &p).map_err(|e| e.to_string())?;
                         }
-                        if let Some(value) = visible {
-                            next.cats[index].visible = value;
-                        }
-                        if let Some(value) = size_percent {
-                            next.cats[index].size_percent = normalize_size_percent(value);
-                        }
-                    }
-                    (id, action == "remove")
-                }
-                _ => return Err("Unknown companion action.".into()),
-            };
-            save(&path(), &next).map_err(|e| format!("Could not save companion settings: {e}"))?;
-            let changed = next.cats.iter().find(|p| p.id == id).cloned();
-            store.profiles = next;
-            store.dirty = false;
-            (changed, remove.then_some(id))
-        };
-        if let Some(id) = remove {
-            if let Some(cat) = app.get_webview_window(&label(id)) {
-                cat.destroy().map_err(|e| e.to_string())?;
+                        Ok(())
+                    },
+                    || publish(&previous, None),
+                    || app.get_webview_window(&label(id)).map_or(Ok(()), |cat| {
+                        cat.destroy().map_err(|e| e.to_string())
+                    }),
+                )?;
             }
-        }
-        if let Some(p) = changed {
-            sync_profile(app, &p, size_percent.is_some()).map_err(|e| e.to_string())?;
+            "reset" => {
+                let id = id.ok_or("A companion ID is required.")?;
+                let p = next.cats.iter_mut().find(|p| p.id == id).ok_or("This companion no longer exists.")?;
+                p.peek_edge = None;
+                if let Some(cat) = app.get_webview_window(&label(id)) {
+                    place(app, &cat, None, p, false).map_err(|e| e.to_string())?;
+                    p.position = cat.outer_position().ok().map(|pos| (pos.x, pos.y));
+                } else {
+                    p.position = None;
+                }
+                publish(&next, Some(id))?;
+                if let Some(cat) = app.get_webview_window(&label(id)) {
+                    let _ = emit_profile(&cat, next.cats.iter().find(|p| p.id == id).unwrap());
+                }
+            }
+            "set" | "remove" => {
+                let id = id.ok_or("A companion ID is required.")?;
+                let index = next.cats.iter().position(|p| p.id == id).ok_or("This companion no longer exists.")?;
+                let old = &previous.cats[index];
+                if action == "remove" {
+                    next.cats.remove(index);
+                    let cat = app.get_webview_window(&label(id));
+                    crate::companion_transaction::reconcile(
+                        || cat.as_ref().map_or(Ok(()), |cat| visible(cat, false).map_err(|e| e.to_string())),
+                        || publish(&next, None),
+                        || cat.as_ref().map_or(Ok(()), |cat| cat.destroy().map_err(|e| e.to_string())),
+                        || publish(&previous, None),
+                        || sync_profile(app, old, false, false).map_err(|e| e.to_string()),
+                    )?;
+                } else {
+                    let p = &mut next.cats[index];
+                    if let Some(skin) = skin { p.skin = checked_skin(skin)?; }
+                    if let Some(value) = visible_value { p.visible = value; }
+                    if let Some(value) = size_percent { p.size_percent = normalize_size_percent(value); }
+                    if let Some(value) = keyboard_layout { p.keyboard_layout = Some(crate::config::normalize_keyboard_layout(&value)); }
+                    if let Some(value) = render_mode { p.render_mode = Some(crate::config::normalize_render_mode(&value)); }
+                    if let Err(err) = publish(&next, None) {
+                        let _ = sync_profile(app, old, false, false);
+                        return Err(err);
+                    }
+                    let p = &next.cats[index];
+                    if let Err(err) = sync_profile(app, p, true, false) {
+                        let rollback = publish(&previous, None);
+                        let restore = sync_profile(app, old, true, false);
+                        return Err(format!("Could not update companion: {err}; rollback: {rollback:?}; window restore: {restore:?}"));
+                    }
+                }
+            }
+            _ => return Err("Unknown companion action.".into()),
         }
         Ok(profiles())
     }
 
     pub(super) fn refresh_skins(app: &AppHandle) {
-        if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
-            return;
-        }
-        let catalog = crate::cats::all_cats();
-        for profile in profiles() {
-            if let Some(cat) = app.get_webview_window(&label(profile.id)) {
-                let _ = cat.emit_to(
-                    EventTarget::window(cat.label()),
-                    SKIN,
-                    companion_skin(&catalog, &profile.skin),
-                );
+        if APP_SHUTTING_DOWN.load(Ordering::Acquire) { return; }
+        for p in profiles() {
+            if let Some(cat) = app.get_webview_window(&label(p.id)) {
+                let _ = emit_profile(&cat, &p);
             }
         }
     }
@@ -649,6 +856,7 @@ pub(crate) struct Interaction {
     pub(crate) locked: bool,
     show_key_bubbles: bool,
     privacy: bool,
+    profile: Profile,
 }
 
 #[tauri::command]
@@ -662,9 +870,10 @@ pub(crate) fn get_companion_interaction(app: AppHandle, caller: tauri::WebviewWi
         let settings = state.settings.lock().ok()?;
         return Some(Interaction {
             id: profile.id,
-            locked: settings.click_through_locked,
+            locked: settings.click_through_locked && !crate::input_hook::is_alt_pressed(),
             show_key_bubbles: settings.show_key_bubbles,
             privacy: crate::input_hook::password_privacy_active(),
+            profile,
         });
     }
     let _ = (app, caller);
@@ -673,67 +882,115 @@ pub(crate) fn get_companion_interaction(app: AppHandle, caller: tauri::WebviewWi
 
 // The main pet has its own drag state and docking logic. Do not write either from a companion.
 #[cfg(windows)]
-fn drag_companion(app: AppHandle, cat: tauri::WebviewWindow) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+static COMPANION_DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+struct ReleaseCompanionDrag;
+#[cfg(windows)]
+impl Drop for ReleaseCompanionDrag {
+    fn drop(&mut self) { COMPANION_DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Release); }
+}
+
+#[cfg(windows)]
+fn drag_companion(app: AppHandle, cat: tauri::WebviewWindow, pressed_at: Option<(i32, i32)>) -> Result<(), String> {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HWND, POINT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, IsWindowVisible, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER,
+        GetCursorPos, GetSystemMetrics, IsWindowVisible, SetWindowPos, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     };
-
-    static DRAGGING: AtomicBool = AtomicBool::new(false);
-    struct ResetDrag;
-    impl Drop for ResetDrag {
-        fn drop(&mut self) { DRAGGING.store(false, Ordering::Release); }
-    }
 
     let interaction = get_companion_interaction(app.clone(), cat.clone())
         .ok_or("No companion to drag.")?;
     if interaction.locked || !cat.is_visible().unwrap_or(false) {
         return Ok(());
     }
-    if DRAGGING.swap(true, Ordering::AcqRel) { return Ok(()); }
-    let _reset = ResetDrag;
     let hwnd = cat.hwnd().map_err(|err| err.to_string())?.0 as HWND;
     let origin = cat.outer_position().map_err(|err| err.to_string())?;
     let mut start = POINT { x: 0, y: 0 };
-    if unsafe { GetCursorPos(&mut start) } == 0 { return Err("Could not read the cursor position.".into()); }
+    if let Some((x, y)) = pressed_at { start = POINT { x, y }; }
+    else if unsafe { GetCursorPos(&mut start) } == 0 { return Err("Could not read the cursor position.".into()); }
+    let mut suppressed_edge = interaction.profile.peek_edge.as_deref().unwrap_or("none");
+    if suppressed_edge != "none" { windows::edge(&app, &cat, "none", false); }
+    let size = cat.outer_size().map_err(|err| err.to_string())?;
+    let (w, h) = (size.width as i32, size.height as i32);
+    let (vx, vy, vw, vh) = unsafe { (
+        GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    ) };
+    let monitors = cat.available_monitors().unwrap_or_default();
+    let work_at = |x: i32, y: i32| {
+        monitors.iter().find(|m| {
+            let (p, s) = (m.position(), m.size());
+            x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32
+        }).map(|m| {
+            let a = m.work_area();
+            (a.position.x, a.position.y, a.size.width as i32, a.size.height as i32)
+        }).filter(|a| a.2 > 0 && a.3 > 0).unwrap_or((vx, vy, vw, vh))
+    };
     let began = Instant::now();
     let mut last = (origin.x, origin.y);
+    let mut candidate = "none";
+    let mut since = began;
+    let mut preview = "none";
+    let mut last_work = work_at(start.x, start.y);
     while began.elapsed() < Duration::from_secs(60)
         && crate::input_hook::win_async_primary_button_down()
         && !windows::is_shutting_down()
         && app.get_webview_window(cat.label()).is_some()
         && unsafe { IsWindowVisible(hwnd) } != 0
     {
-        if app.state::<crate::AppState>().settings.lock().map_or(true, |s| s.click_through_locked) {
+        if app.state::<crate::AppState>().settings.lock().map_or(true, |s| s.click_through_locked && !crate::input_hook::is_alt_pressed()) {
             break;
         }
         let mut cursor = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut cursor) } == 0 { break; }
-        let next = (
+        let next = crate::clamp_pet_drag_position(
             origin.x.saturating_add(cursor.x.saturating_sub(start.x)),
             origin.y.saturating_add(cursor.y.saturating_sub(start.y)),
+            w, h, vx, vy, vw, vh,
         );
         if next != last {
             // Use a regular move, not the Windows caption drag (which can snap or tile).
             if unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), next.0, next.1, 0, 0,
-                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER) } == 0 {
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER) } == 0 {
+                windows::edge(&app, &cat, "none", true);
                 return Err("Could not move the companion window.".into());
             }
             last = next;
         }
+        last_work = work_at(cursor.x, cursor.y);
+        let raw = crate::detect_corner_safe_peek_edge(cursor.x, cursor.y, last.0, last.1,
+            w, h, last_work.0, last_work.1, last_work.2, last_work.3);
+        if raw == "none" { suppressed_edge = "none"; }
+        let next_edge = if raw == suppressed_edge { "none" } else { raw };
+        if next_edge != candidate { candidate = next_edge; since = Instant::now(); }
+        if preview != candidate && (candidate == "none" || since.elapsed() >= Duration::from_millis(200)) {
+            preview = candidate;
+            windows::edge(&app, &cat, preview, true);
+        }
         std::thread::sleep(Duration::from_millis(8));
     }
+    windows::edge(&app, &cat, "none", true);
+    if let Some((x, y)) = crate::compute_edge_peek_snap_pos(preview, last.1, w, h,
+        last_work.0, last_work.1, last_work.2, last_work.3) {
+        cat.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
+        windows::edge(&app, &cat, preview, false);
+    }
+    windows::flush().map_err(|e| format!("Could not save companion position: {e}"))?;
     Ok(())
 }
 
 #[tauri::command]
 pub(crate) async fn start_companion_drag(app: AppHandle, caller: tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(windows)]
-    return tauri::async_runtime::spawn_blocking(move || drag_companion(app, caller))
-        .await.map_err(|err| err.to_string())?;
+    {
+        if COMPANION_DRAG_ACTIVE.swap(true, std::sync::atomic::Ordering::AcqRel) { return Ok(()); }
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _guard = ReleaseCompanionDrag;
+            drag_companion(app, caller, None)
+        }).await.map_err(|err| err.to_string())?;
+    }
     #[cfg(not(windows))]
     {
         let _ = (app, caller);
@@ -752,17 +1009,20 @@ pub(crate) fn get_companion_profiles(caller: tauri::WebviewWindow) -> Vec<Profil
 }
 
 #[tauri::command]
-pub(crate) fn get_companion_skin(
-    caller: tauri::WebviewWindow,
-) -> Option<crate::cats::CatSkinConfig> {
+pub(crate) fn preview_companion_scale(app: AppHandle, caller: tauri::WebviewWindow, id: u32, scale: f64) -> Result<(), String> {
     #[cfg(windows)]
-    if supported() {
-        let id = windows::id_from_window(&caller)?;
-        let profile = windows::profiles().into_iter().find(|p| p.id == id)?;
-        return companion_skin(&crate::cats::all_cats(), &profile.skin).cloned();
+    if caller.label() == "menu" && supported() && scale.is_finite()
+        && app.state::<crate::AppState>().menu_companion.load(std::sync::atomic::Ordering::Acquire) == id
+    {
+        return windows::preview_scale(&app, id, scale.clamp(0.20, 1.50));
     }
-    let _ = caller;
-    None
+    let _ = (app, caller, id, scale);
+    Err("No companion selected for preview.".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn emit_cursor(app: &AppHandle, x: i32, y: i32, alt: bool) {
+    if supported() { windows::emit_cursor(app, x, y, alt); }
 }
 
 #[tauri::command]
@@ -774,12 +1034,14 @@ pub(crate) async fn change_companion(
     skin: Option<String>,
     visible: Option<bool>,
     size_percent: Option<u16>,
+    keyboard_layout: Option<String>,
+    render_mode: Option<String>,
 ) -> Result<Vec<Profile>, String> {
     #[cfg(windows)]
     if caller.label() == "menu" && supported() {
-        return windows::change(&app, &action, id, skin, visible, size_percent);
+        return windows::change(&app, &action, id, skin, visible, size_percent, keyboard_layout, render_mode);
     }
-    let _ = (app, caller, action, id, skin, visible, size_percent);
+    let _ = (app, caller, action, id, skin, visible, size_percent, keyboard_layout, render_mode);
     Err("Companion management requires the Windows 10/11 settings menu.".into())
 }
 
@@ -907,8 +1169,12 @@ mod tests {
         profiles.normalize();
         assert_eq!(profiles.cats[0].size_percent, 100);
         assert_eq!(profiles.cats[1].size_percent, 125);
-        assert_eq!(companion_dimensions(200), (390.0, 411.0));
-        assert_eq!(companion_dimensions(0), (130.0, 137.0));
+        assert_eq!(companion_dimensions("98", 200), crate::window_dimensions("98", 1.5));
+        assert_eq!(companion_dimensions("108", 0), crate::window_dimensions("108", 0.2));
+        assert_eq!(companion_dimensions("65", 83), crate::window_dimensions("65", 0.83));
+        assert_eq!(profiles.cats[0].keyboard_layout, None);
+        profiles.cats[0].keyboard_layout = Some("108".into());
+        profiles.cats[0].render_mode = Some("3d".into());
         profiles.cats[0].size_percent = 75;
         let loaded: Profiles = serde_json::from_str(&serde_json::to_string(&profiles).unwrap()).unwrap();
         assert_eq!(loaded.cats, profiles.cats);

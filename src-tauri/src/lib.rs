@@ -18,6 +18,8 @@ mod mcp;
 mod obs;
 mod privacy;
 mod tray;
+#[cfg(any(windows, test))]
+mod companion_transaction;
 mod second_cat;
 #[cfg(target_os = "macos")]
 mod trackpad;
@@ -2705,16 +2707,26 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     }
     handover_stage::cancel(app);
     state.treat_active.store(true, Ordering::Relaxed);
-    let _ = app.emit(
+    let _ = app.emit_to(
+        tauri::EventTarget::window("main"),
         "kuro-treat-feed",
         serde_json::json!({ "action": "start", "flavor": resolved_flavor }),
     );
 }
 
 #[tauri::command]
-async fn start_treat_feed_from_menu(app: AppHandle, flavor: Option<String>) {
+async fn start_treat_feed_from_menu(app: AppHandle, caller: tauri::WebviewWindow, flavor: Option<String>) {
+    let id = get_menu_companion_id(app.clone(), caller);
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        trigger_treat_feed_internal(&app, flavor);
+        if let Some(id) = id {
+            close_context_menu_inner(&app);
+            if let Some(cat) = app.get_webview_window(&format!("companion-cat-{id}")) {
+                let _ = cat.emit_to(tauri::EventTarget::window(cat.label()), "kuro-treat-feed",
+                    serde_json::json!({ "action": "start", "flavor": flavor }));
+            }
+        } else {
+            trigger_treat_feed_internal(&app, flavor);
+        }
     })
     .await;
 }
@@ -7707,6 +7719,8 @@ fn start_hit_test_loop(
             }
             let alt_override = input_hook::is_alt_pressed();
             let effective_locked = locked && !alt_override;
+            #[cfg(windows)]
+            second_cat::emit_cursor(&app, cx, cy, alt_override);
 
             // Map window-relative (rx, ry) into exact pet-local (pet_rx, pet_ry):
             // - In 2D mode (and Win7 ULW), when the window hits a min floor larger than `base * scale`,
@@ -9359,7 +9373,7 @@ pub fn run() {
             close_context_menu,
             get_pet_runtime_status,
             second_cat::get_companion_profiles,
-            second_cat::get_companion_skin,
+            second_cat::preview_companion_scale,
             second_cat::change_companion,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,

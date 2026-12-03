@@ -1,5 +1,6 @@
 import './pet.css';
 import type { PadPoint } from './trackpad';
+import { resolveCompanionSettings, type CompanionProfile } from './companionProfile';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -326,8 +327,20 @@ let currentPeekEdge: PeekEdge = 'none';
 let currentPeekPreviewEdge: PeekEdge = 'none';
 let win7AfterRenderHook: (() => void) | null = null;
 const isTauriRuntime = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const companionWindow = isTauriRuntime && getCurrentWindow().label.startsWith('companion-cat-');
+let companionProfile: CompanionProfile | null = null;
+let sharedSettings = settings;
+
+// Same renderer and interaction code in each WebView, but only the main window
+// drives app-wide hooks, updater, agent/OBS overlays, and native dock state.
+function desktopSettings(next: AppSettings): AppSettings {
+  if (!companionWindow) return next;
+  sharedSettings = next;
+  return resolveCompanionSettings(sharedSettings, companionProfile);
+}
+
 const stageHost: HandoverStageHost | undefined =
-  isTauriRuntime && !isMacPlatform()
+  !companionWindow && isTauriRuntime && !isMacPlatform()
     ? {
         begin: async (stageId) => {
           const g = await invoke<HandoverStageGeometry>('begin_handover_stage', { stageId });
@@ -363,6 +376,7 @@ function setAllPeekPreview(edge: PeekEdge): void {
 let lastPetSyncAt = 0;
 let lastDragVelSyncAt = 0;
 function syncPetInteractionToLive(ev: PetInteractionEvent): void {
+  if (companionWindow) return;
   const now = performance.now();
   if (ev.kind === 'pet') {
     if (now - lastPetSyncAt < 140) return;
@@ -448,7 +462,7 @@ function cleanupTreatModeDesktop(stopEngines: boolean): void {
     treatHudPillEl.classList.add('hidden');
   }
   if (wasActive || stopEngines) {
-    void invoke('set_treat_active', { active: false }).catch(() => {});
+    if (!companionWindow) void invoke('set_treat_active', { active: false }).catch(() => {});
   }
   syncWin7OverlayFn?.(false);
 }
@@ -480,7 +494,7 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
 
 function startTreatModeDesktop(flavor?: string): void {
   if (privacyActive || settings.catBreed === 'dafeiyu') {
-    void invoke('set_treat_active', { active: false }).catch(() => {});
+    if (!companionWindow) void invoke('set_treat_active', { active: false }).catch(() => {});
     return;
   }
   closeContextMenu();
@@ -488,7 +502,7 @@ function startTreatModeDesktop(flavor?: string): void {
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
-    void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+    if (!companionWindow) void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
   }
 
   const resolved = normalizeTreatFlavor(flavor ?? settings.treatFlavor);
@@ -498,7 +512,7 @@ function startTreatModeDesktop(flavor?: string): void {
   lastTreatDomMoveAt = 0;
   canvas.classList.add('treat-mode');
   canvas3d.classList.add('treat-mode');
-  void invoke('set_treat_active', { active: true }).catch(() => {});
+  if (!companionWindow) void invoke('set_treat_active', { active: true }).catch(() => {});
 
   suppressTreatEndSync = true;
   if (active3d && engine3d) {
@@ -525,7 +539,16 @@ let isWin7Ulw = false;
 let lastPadPoints: readonly PadPoint[] = [];
 let padUnavailable = false;
 let active3d = false;
-let privacyActive = false;
+let privacyActive = companionWindow;
+let privacyEvents = 0;
+async function refreshCompanionPrivacy(): Promise<void> {
+  const generation = privacyEvents;
+  const snapshot = await invoke<{ privacy: boolean } | null>('get_companion_interaction').catch(() => null);
+  if (!snapshot || privacyEvents !== generation) return;
+  privacyActive = snapshot.privacy;
+  engine?.setPrivacyMode(privacyActive);
+  engine3d?.setPrivacyMode(privacyActive);
+}
 let gameActive = false;
 let gpuEcoActive = false;
 let tabletActive = false;
@@ -698,6 +721,7 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
   lastBubbleReqTop = targetTop;
   lastBubbleReqHoriz = targetHoriz;
   bubbleHeadroomInFlight = true;
+  if (companionWindow) return;
   void invoke<BubbleHeadroomInsets | number>('set_agent_bubble_headroom', {
     requestedLog: targetTop,
     requestedHorizLog: targetHoriz,
@@ -1711,7 +1735,7 @@ function syncMenuUI(): void {
     engine?.setRenderScale(settings.scale);
   }
   catAudio.setMasterVolume(normalizeVolume(settings.soundVolume));
-  catAudio.setMuted(Boolean(settings.soundMuted));
+  catAudio.setMuted(companionWindow || Boolean(settings.soundMuted));
   catAudio.setEnabled(settings.soundEnabled);
   catAudio.setIdlePurrEnabled(Boolean(settings.idlePurrEnabled));
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
@@ -1722,7 +1746,7 @@ function syncMenuUI(): void {
 
 function syncWindowInteractiveState(): void {
   const open = Boolean(menuEl && !menuEl.classList.contains('hidden'));
-  void invoke('set_menu_open', { open });
+  if (!companionWindow) void invoke('set_menu_open', { open });
 }
 
 function syncTailPickerBounds(): void {
@@ -1784,7 +1808,8 @@ function openContextMenu(clientX: number, clientY: number): void {
     syncWindowInteractiveState();
     syncWin7OverlayFn?.(false);
   }
-  void invoke('open_context_menu').catch(() => {
+  void invoke(companionWindow ? 'open_companion_context_menu' : 'open_context_menu').catch(() => {
+    if (companionWindow) return;
     // Defensive fallback to inline menu if side-window creation ever fails on an unsupported WM
     void ensureInlineContextMenuMounted().then((el) => {
       if (!el) return;
@@ -1907,6 +1932,7 @@ async function confirmTailPicker(): Promise<void> {
 }
 
 async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
+  if (companionWindow) return;
   if (patch.renderMode === '3d') {
     webgl3dUnavailable = false;
   }
@@ -2239,6 +2265,34 @@ async function triggerManualUpdateCheck(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  if (companionWindow) {
+    document.documentElement.classList.add('desktop-companion');
+    await listen<CompanionProfile>('kuro-companion-profile', (ev) => {
+      if (ev.payload.renderMode !== companionProfile?.renderMode) webgl3dUnavailable = false;
+      companionProfile = ev.payload;
+      setAllPeekEdge(ev.payload.peekEdge ?? 'none');
+      settings = desktopSettings(sharedSettings);
+      engine?.setRenderScale(settings.scale);
+      engine3d?.setRenderScale(1);
+      syncMenuUI();
+      void refreshCompanionPrivacy();
+    });
+    await listen<boolean>('kuro-companion-visibility', (ev) => {
+      if (ev.payload) void refreshCompanionPrivacy();
+      else {
+        privacyEvents++;
+        privacyActive = true;
+        engine?.setPrivacyMode(true);
+        engine3d?.setPrivacyMode(true);
+      }
+    });
+    const snapshot = await invoke<{ profile: CompanionProfile; privacy: boolean } | null>('get_companion_interaction').catch(() => null);
+    if (snapshot) {
+      companionProfile = snapshot.profile;
+      setAllPeekEdge(snapshot.profile.peekEdge ?? 'none');
+      privacyActive = snapshot.privacy;
+    }
+  }
   try {
     const [loadedSettings, loadedCats, loadedVer, resolvedLoc, loadedAdmin] = await Promise.all([
       invoke<AppSettings>('get_settings'),
@@ -2250,7 +2304,7 @@ async function bootstrap(): Promise<void> {
         elevated: false,
       })),
     ]);
-    settings = loadedSettings;
+    settings = desktopSettings(loadedSettings);
     adminStatus = loadedAdmin;
     lastKnownLockState = settings.clickThroughLocked;
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
@@ -2277,7 +2331,7 @@ async function bootstrap(): Promise<void> {
     syncMenuUI();
   }
 
-  await listen<UpdateProgressEvent>('kuro-update-status', (ev) => {
+  if (!companionWindow) await listen<UpdateProgressEvent>('kuro-update-status', (ev) => {
     handleUpdateProgressEvent(ev.payload, false);
   });
 
@@ -2468,7 +2522,7 @@ async function bootstrap(): Promise<void> {
       const nextVol = currentlyMuted ? (curVol <= 0.001 ? 1.0 : curVol) : 1.0;
       updateVolumeSliderVisual(nextVol, false);
       catAudio.setMasterVolume(nextVol);
-      catAudio.setMuted(false);
+      catAudio.setMuted(companionWindow);
       void applySettingsPatch({ soundVolume: nextVol, soundMuted: false });
     });
   }
@@ -2477,7 +2531,9 @@ async function bootstrap(): Promise<void> {
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevLock = lastKnownLockState;
     const prevRenderMode = settings.renderMode;
-    settings = ev.payload;
+    const prevScale = settings.scale;
+    settings = desktopSettings(ev.payload);
+    if (prevScale !== settings.scale) engine3d?.setRenderScale(1);
     if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
       webgl3dUnavailable = false;
     }
@@ -2506,7 +2562,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen('kuro-open-tail-picker', () => {
+  if (!companionWindow) await listen('kuro-open-tail-picker', () => {
     void openTailPicker();
   });
 
@@ -2532,20 +2588,22 @@ async function bootstrap(): Promise<void> {
     getActiveTreatEngine()?.setTreatPointer(e.clientX, e.clientY, false);
   });
 
-  await listen<number>('kuro-scale-preview', (ev) => {
+  await listen<number>(companionWindow ? 'kuro-companion-scale-preview' : 'kuro-scale-preview', (ev) => {
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
-      engine?.setRenderScale(Math.max(0.2, Math.min(1.5, ev.payload)));
+      const preview = Math.max(0.2, Math.min(1.5, ev.payload));
+      engine?.setRenderScale(preview);
+      engine3d?.setRenderScale(preview / settings.scale);
     }
   });
 
-  await listen<number>('kuro-opacity-preview', (ev) => {
+  if (!companionWindow) await listen<number>('kuro-opacity-preview', (ev) => {
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
       applyPetOpacity(ev.payload);
     }
   });
 
   await listen<{ volume?: number; muted?: boolean }>('kuro-volume-preview', (ev) => {
-    if (!ev.payload) return;
+    if (companionWindow || !ev.payload) return;
     if (typeof ev.payload.volume === 'number' && Number.isFinite(ev.payload.volume)) {
       catAudio.setMasterVolume(normalizeVolume(ev.payload.volume));
     }
@@ -2822,12 +2880,12 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<{ stageId: number }>('kuro-handover-stage-cancelled', (ev) => {
+  if (!companionWindow) await listen<{ stageId: number }>('kuro-handover-stage-cancelled', (ev) => {
     document.documentElement.style.removeProperty('--pet-stage-w');
     engine3d?.onDesktopStageCancelled(ev.payload.stageId);
   });
 
-  await listen<number | null>('kuro-bubble-headroom-reset', (ev) => {
+  if (!companionWindow) await listen<number | null>('kuro-bubble-headroom-reset', (ev) => {
     const nextEpoch = typeof ev.payload === 'number' && Number.isFinite(ev.payload) ? ev.payload : undefined;
     resetBubbleHeadroomCss(nextEpoch);
     engine?.resize();
@@ -2836,6 +2894,7 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<boolean>('kuro-privacy', (ev) => {
+    privacyEvents++;
     privacyActive = Boolean(ev.payload);
     if (privacyActive) {
       releaseVirtualKey(true);
@@ -2875,11 +2934,11 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
+  if (!companionWindow) await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
     agentCompanion.handleEvent(ev.payload);
   });
 
-  await listen<PetInteractionEvent>('kuro-pet-interaction', (ev) => {
+  if (!companionWindow) await listen<PetInteractionEvent>('kuro-pet-interaction', (ev) => {
     if (!ev.payload || privacyActive) return;
     const target = active3d && engine3d ? engine3d : engine;
     if (target) {
@@ -2887,14 +2946,14 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<string>('kuro-peek-edge', (ev) => {
+  await listen<string>(companionWindow ? 'kuro-companion-peek-edge' : 'kuro-peek-edge', (ev) => {
     const raw = ev.payload;
     const edge: PeekEdge = raw === 'left' || raw === 'right' ? raw : 'none';
     setAllPeekEdge(edge);
     scheduleAgentBubbleLayout();
   });
 
-  await listen<string>('kuro-peek-preview', (ev) => {
+  await listen<string>(companionWindow ? 'kuro-companion-peek-preview' : 'kuro-peek-preview', (ev) => {
     const raw = ev.payload;
     const edge: PeekEdge = raw === 'left' || raw === 'right' ? raw : 'none';
     setAllPeekPreview(edge);
@@ -2920,7 +2979,7 @@ async function bootstrap(): Promise<void> {
     }, 32);
   });
 
-  await listen<boolean>('kuro-native-drag', (ev) => {
+  await listen<boolean>(companionWindow ? 'kuro-companion-native-drag' : 'kuro-native-drag', (ev) => {
     const active = Boolean(ev.payload);
     nativeDragActive = active;
     if (active) {
@@ -3061,7 +3120,7 @@ async function bootstrap(): Promise<void> {
   let prevOverCat = false;
   let prevAltOverride = false;
   let prevNearLocalGaze = false;
-  await listen<WindowCursorInfo>('kuro-cursor', (ev) => {
+  await listen<WindowCursorInfo>(companionWindow ? 'kuro-companion-cursor' : 'kuro-cursor', (ev) => {
     lastBackendCursorAt = performance.now();
     const c = ev.payload;
     const nextAltOverride = Boolean(c.altOverride);
@@ -3265,7 +3324,9 @@ async function bootstrap(): Promise<void> {
     if (!privacyActive) syncPetInteractionToLive({ kind: 'drag', active: true });
     let usedFallbackDrag = false;
     try {
-      if (usesNativeDrag) {
+      if (companionWindow) {
+        await invoke('start_companion_drag').catch((error) => console.warn('Companion drag:', error));
+      } else if (usesNativeDrag) {
         // Windows, macOS, and Linux X11 use native 120Hz `start_pet_drag`, which coordinates
         // `state.dragging` internally. Do NOT pre-call `set_dragging(true)` beforehand; only call
         // `set_dragging` when falling back to `getCurrentWindow().startDragging()` (e.g. pure Wayland).
@@ -3273,7 +3334,7 @@ async function bootstrap(): Promise<void> {
         if (!nativeHandled) {
           usedFallbackDrag = true;
           if (wasPeeking) {
-            void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+            if (!companionWindow) void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
           }
           void invoke('set_dragging', { dragging: true });
           await getCurrentWindow().startDragging();
@@ -3291,7 +3352,7 @@ async function bootstrap(): Promise<void> {
         const linuxWaited = await invoke<boolean>('wait_linux_drag_end').catch(() => false);
         if (!linuxWaited) {
           if (wasPeeking) {
-            void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+            if (!companionWindow) void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
           }
           await waitForFallbackMouseUp();
         }
@@ -3310,7 +3371,7 @@ async function bootstrap(): Promise<void> {
       if (usedFallbackDrag) {
         void invoke('set_dragging', { dragging: false });
       }
-      void invoke<string>('sync_peek_edge_after_drag')
+      if (!companionWindow) void invoke<string>('sync_peek_edge_after_drag')
         .then((raw) => {
           const edge: PeekEdge = raw === 'left' || raw === 'right' ? raw : 'none';
           setAllPeekEdge(edge);
@@ -3588,7 +3649,7 @@ async function bootstrap(): Promise<void> {
     if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
       setAllPeekEdge('none');
       scheduleAgentBubbleLayout();
-      void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+      if (!companionWindow) void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
     }
   };
   canvas3dDblClickListener = handleCanvasDblClick;
@@ -4009,7 +4070,7 @@ async function bootstrap(): Promise<void> {
   // UpdateLayeredWindow(ULW_ALPHA) presenter window for true 256-level per-pixel anti-aliased
   // transparency (zero white box, zero jagged edges) on both Aero and Win7 Basic desktops.
   try {
-    const useWin7Ulw = await invoke<boolean>('is_win7_ulw_mode');
+    const useWin7Ulw = !companionWindow && await invoke<boolean>('is_win7_ulw_mode');
     if (useWin7Ulw) {
       isWin7Ulw = true;
       applyPetOpacity(settings.opacity);
@@ -4157,10 +4218,12 @@ async function bootstrap(): Promise<void> {
     // Non-Win7 or unsupported: keep native transparency untouched
   }
 
+  if (companionWindow) void refreshCompanionPrivacy();
+
   // Issue #41 safety reminder: when click-through lock was persisted across restarts,
   // briefly show a one-click [解锁] toast so users can never feel trapped (even at 20%-36% scale).
   if (
-    settings.clickThroughLocked &&
+    !companionWindow && settings.clickThroughLocked &&
     !(settings.obsEnabled && settings.obsHidePet) &&
     !(settings.liveCaptureEnabled && settings.liveHidePet)
   ) {
@@ -4173,7 +4236,7 @@ async function bootstrap(): Promise<void> {
 
   // If the background updater already discovered a release before the webview finished loading, show it.
   try {
-    const cachedUpd = await invoke<UpdateInfo | null>('get_cached_update_info');
+    const cachedUpd = companionWindow ? null : await invoke<UpdateInfo | null>('get_cached_update_info');
     if (cachedUpd?.hasUpdate) {
       latestUpdateInfo = cachedUpd;
       setUpdateHint(`⬆ v${cachedUpd.latestVersion}`, 'ready');

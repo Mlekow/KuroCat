@@ -8,6 +8,12 @@
   <body class="menu-window-body">
     <div id="context-menu" inert class="context-menu floating-side-menu tab-menu-layout scheme-a-menu">
       <div id="companion-menu-scope" class="hidden" role="status" style="padding: 4px 12px; font-size: 11px; color: inherit"></div>
+      <div id="companion-quick-actions" class="companion-controls hidden" style="padding: 4px 12px">
+        <button id="companion-quick-add" type="button" data-i18n="menu.companion_quick_add">添加伙伴猫</button>
+        <button id="companion-quick-remove" class="hidden" type="button">删除这只猫</button>
+        <button id="companion-quick-cancel" class="hidden" type="button" data-i18n="menu.companion_cancel_remove">取消</button>
+      </div>
+      <div id="companion-quick-error" role="alert" style="padding: 0 12px; font-size: 11px; overflow-wrap: anywhere"></div>
       <!-- Top Bar -->
       <div class="menu-header-row">
         <div class="menu-header" id="menu-header">🐈‍⬛ KuroCat 小黑猫</div>

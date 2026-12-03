@@ -1,3 +1,4 @@
+import type { CompanionProfile } from './companionProfile';
 import './style.css';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
@@ -449,15 +450,16 @@ function renderFooterUpdateState(customLabel?: string, ready = false): void {
 }
 
 function closeMenu(): void {
+  resetCompanionPreview();
   void invoke('close_context_menu');
 }
 
 function updateScaleSliderVisual(scaleVal: number): void {
-  const minimum = menuCompanionId === null ? 20 : 50;
+  const minimum = 20;
   const pctNum = Math.round(Math.max(minimum, Math.min(150, scaleVal * 100)));
   if (scaleSliderEl) {
     scaleSliderEl.min = String(minimum);
-    scaleSliderEl.step = menuCompanionId === null ? '1' : '25';
+    scaleSliderEl.step = '1';
     scaleSliderEl.value = String(pctNum);
     const fillPct = ((pctNum - minimum) / (150 - minimum)) * 100;
     const tick = document.getElementById('scale-min-tick');
@@ -581,7 +583,7 @@ function renderBreedPills(): void {
 }
 
 function syncInteractCollapseUI(): void {
-  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
+  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(activeMenuCompanion()?.keyboardLayout ?? settings.keyboardLayout);
   const kbLabelKey =
     kbLayout === '98'
       ? 'menu.kb_98_short'
@@ -636,27 +638,44 @@ function setToggleSwitch(id: string, on: boolean): void {
   el.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
-interface CompanionProfile {
-  id: number;
-  skin: string;
-  visible: boolean;
-  sizePercent: number;
-}
-
 let companionProfiles: CompanionProfile[] = [];
 let companionsBusy = false;
 let companionsLoaded = false;
 let menuCompanionId: number | null = null;
 let menuOpenVersion = 0;
+let confirmingRemoveId: number | null = null;
+let previewCatSize: { id: number; saved: number } | null = null;
+function resetCompanionPreview(): void {
+  const preview = previewCatSize;
+  previewCatSize = null;
+  if (preview) void invoke('preview_companion_scale', { id: preview.id, scale: preview.saved }).catch(() => {});
+}
+
 const activeMenuCompanion = () => companionProfiles.find((p) => p.id === menuCompanionId);
 
 function setMenuScope(id: number | null): void {
+  if (menuCompanionId !== id) resetCompanionPreview();
   menuCompanionId = id;
+  confirmingRemoveId = null;
   sliderDragging = false;
   shouldScrollActiveBreed = true;
 }
 
 function renderMenuScope(): void {
+  const profile = activeMenuCompanion();
+  const actions = document.getElementById('companion-quick-actions');
+  const add = document.querySelector<HTMLButtonElement>('#companion-quick-add');
+  const remove = document.querySelector<HTMLButtonElement>('#companion-quick-remove');
+  const cancel = document.querySelector<HTMLButtonElement>('#companion-quick-cancel');
+  const confirming = profile !== undefined && confirmingRemoveId === profile.id;
+  actions?.classList.toggle('hidden', !petRuntimeStatus.companionsSupported);
+  if (add) add.disabled = !companionsLoaded || companionsBusy || companionProfiles.length >= 3;
+  if (remove) {
+    remove.classList.toggle('hidden', !profile);
+    remove.disabled = companionsBusy;
+    remove.textContent = t(confirming ? 'menu.companion_confirm_remove' : 'menu.companion_quick_remove');
+  }
+  cancel?.classList.toggle('hidden', !confirming);
   const scope = document.getElementById('companion-menu-scope');
   if (!scope) return;
   scope.classList.toggle('hidden', menuCompanionId === null);
@@ -723,22 +742,23 @@ function renderCompanionManager(): void {
     });
     controls.append(select);
     if (profile) {
-      const size = document.createElement('select');
+      const size = document.createElement('input');
+      size.type = 'number';
+      size.min = '20';
+      size.max = '150';
+      size.step = '1';
       size.className = 'lang-select';
       size.id = `companion-size-${profile.id}`;
       size.disabled = companionsBusy;
       size.setAttribute('aria-label', t('menu.companion_size'));
-      const current = profile.sizePercent ?? 100;
-      for (const percent of [...new Set([50, 75, 100, 125, 150, current])].sort((a, b) => a - b)) {
-        const option = document.createElement('option');
-        option.value = String(percent);
-        option.textContent = t('menu.companion_size_percent', { percent });
-        option.selected = percent === current;
-        size.append(option);
-      }
-      size.addEventListener('change', () => void changeCompanions({
-        action: 'set', id: profile.id, sizePercent: Number(size.value),
-      }));
+      size.value = String(profile.sizePercent ?? 100);
+      size.addEventListener('change', () => {
+        if (!size.valueAsNumber || !size.validity.valid) {
+          size.value = String(profile.sizePercent ?? 100);
+          return;
+        }
+        void changeCompanions({ action: 'set', id: profile.id, sizePercent: size.valueAsNumber });
+      });
       controls.append(size);
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -762,19 +782,24 @@ function renderCompanionManager(): void {
 }
 
 async function changeCompanions(
-  command: { action: 'add' | 'set' | 'remove'; id?: number; skin?: string; visible?: boolean; sizePercent?: number },
-): Promise<void> {
-  if (companionsBusy || !companionsLoaded) return;
+  command: { action: 'add' | 'set' | 'remove' | 'reset'; id?: number; skin?: string; visible?: boolean; sizePercent?: number; keyboardLayout?: KeyboardLayoutId; renderMode?: '2d' | '3d' },
+): Promise<boolean> {
+  if (companionsBusy || !companionsLoaded) return false;
   companionsBusy = true;
   const error = document.getElementById('companion-error');
+  const quickError = document.getElementById('companion-quick-error');
   if (error) error.textContent = '';
+  if (quickError) quickError.textContent = '';
+  renderMenuScope();
   renderCompanionManager();
   try {
     companionProfiles = await invoke<CompanionProfile[]>('change_companion', command);
+    return true;
   } catch (reason) {
     if (error) error.textContent = `${t('menu.companion_error')} ${String(reason)}`;
-    // The profile may be saved even when its native window failed to open.
+    if (quickError) quickError.textContent = `${t('menu.companion_error')} ${String(reason)}`;
     await refreshCompanions().catch(console.warn);
+    return false;
   } finally {
     companionsBusy = false;
     syncUI();
@@ -981,7 +1006,7 @@ function syncUI(): void {
     updateVolumeSliderVisual(settings.soundVolume, settings.soundMuted);
   }
 
-  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
+  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(activeMenuCompanion()?.keyboardLayout ?? settings.keyboardLayout);
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
   syncDeskOptions(settings, isMacPlatform(), padUnavailable);
   document.querySelectorAll<HTMLButtonElement>('[data-kblayout]').forEach((btn) => {
@@ -1037,10 +1062,11 @@ function syncUI(): void {
 
   syncInteractCollapseUI();
 
-  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const scopedBreed = activeMenuCompanion()?.skin ?? settings.catBreed;
+  const activeCat = catList.find((c) => c.id === scopedBreed) ?? catList[0];
   renderBreedPills();
 
-  const renderMode = settings.renderMode === '2d' ? '2d' : '3d';
+  const renderMode = (activeMenuCompanion()?.renderMode ?? settings.renderMode) === '2d' ? '2d' : '3d';
   const collarColor =
     settings.collarColor === 'red' ||
     settings.collarColor === 'blue' ||
@@ -1057,8 +1083,8 @@ function syncUI(): void {
     btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
   });
 
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
-  const curBreedId = (settings.catBreed || 'black').trim();
+  const isDafeiyu = scopedBreed === 'dafeiyu';
+  const curBreedId = (scopedBreed || 'black').trim();
   const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
     curBreedId,
     settings.catNameTags,
@@ -1437,7 +1463,8 @@ async function bootstrap(): Promise<void> {
 
       const renderModeAttr = target.dataset.rendermode;
       if (renderModeAttr === '2d' || renderModeAttr === '3d') {
-        void applySettingsPatch({ renderMode: renderModeAttr });
+        if (menuCompanionId === null) void applySettingsPatch({ renderMode: renderModeAttr });
+        else void changeCompanions({ action: 'set', id: menuCompanionId, renderMode: renderModeAttr });
         return;
       }
 
@@ -1488,7 +1515,8 @@ async function bootstrap(): Promise<void> {
 
       const kbLayoutAttr = target.dataset.kblayout;
       if (isKeyboardLayoutId(kbLayoutAttr)) {
-        void applySettingsPatch({ keyboardLayout: kbLayoutAttr });
+        if (menuCompanionId === null) void applySettingsPatch({ keyboardLayout: kbLayoutAttr });
+        else void changeCompanions({ action: 'set', id: menuCompanionId, keyboardLayout: kbLayoutAttr });
         return;
       }
 
@@ -1702,8 +1730,8 @@ async function bootstrap(): Promise<void> {
           void createDesktopShortcut();
           break;
         case 'reset-pos':
-          void invoke('reset_position');
-          closeMenu();
+          if (menuCompanionId === null) { void invoke('reset_position'); closeMenu(); }
+          else void changeCompanions({ action: 'reset', id: menuCompanionId }).then((ok) => { if (ok) closeMenu(); });
           break;
         case 'check-update':
           void triggerManualUpdateCheck();
@@ -1998,6 +2026,26 @@ async function bootstrap(): Promise<void> {
     }
   }
   document.getElementById('companion-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
+  document.getElementById('companion-quick-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
+  document.getElementById('companion-quick-remove')?.addEventListener('click', () => {
+    const profile = activeMenuCompanion();
+    if (!profile) return;
+    if (confirmingRemoveId !== profile.id) {
+      confirmingRemoveId = profile.id;
+      renderMenuScope();
+      return;
+    }
+    confirmingRemoveId = null;
+    const generation = menuOpenVersion;
+    void changeCompanions({ action: 'remove', id: profile.id }).then((ok) => {
+      if (ok && menuOpenVersion === generation) closeMenu();
+    });
+  });
+  document.getElementById('companion-quick-cancel')?.addEventListener('click', () => {
+    confirmingRemoveId = null;
+    renderMenuScope();
+    document.getElementById('companion-quick-remove')?.focus();
+  });
   await refreshCompanions().catch((reason) => {
     const error = document.getElementById('companion-error');
     if (error) error.textContent = String(reason);
@@ -2145,12 +2193,25 @@ async function bootstrap(): Promise<void> {
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
       updateScaleSliderVisual(nextScale);
       if (menuCompanionId === null) void invoke('preview_scale', { scale: nextScale }).catch(() => {});
+      else {
+        const p = activeMenuCompanion();
+        if (!p) return;
+        previewCatSize = { id: p.id, saved: (p.sizePercent ?? 100) / 100 };
+        void invoke('preview_companion_scale', { id: p.id, scale: nextScale }).catch(() => {});
+      }
     });
     const commitSliderScale = () => {
       sliderDragging = false;
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
       if (menuCompanionId === null) void applySettingsPatch({ scale: nextScale });
-      else void changeCompanions({ action: 'set', id: menuCompanionId, sizePercent: Math.round(nextScale * 100) });
+      else {
+        const previous = previewCatSize;
+        previewCatSize = null;
+        void changeCompanions({ action: 'set', id: menuCompanionId, sizePercent: Math.round(nextScale * 100) })
+          .then((ok) => {
+            if (!ok && previous) void invoke('preview_companion_scale', { id: previous.id, scale: previous.saved }).catch(() => {});
+          });
+      }
     };
     scaleSliderEl.addEventListener('change', commitSliderScale);
     scaleSliderEl.addEventListener('pointerup', () => {
@@ -2310,6 +2371,8 @@ async function bootstrap(): Promise<void> {
   const refreshMenuOnOpen = async (id: number | null) => {
     const version = ++menuOpenVersion;
     setMenuScope(id);
+    const quickError = document.getElementById('companion-quick-error');
+    if (quickError) quickError.textContent = '';
     menuEl.inert = true;
     try {
       const [
