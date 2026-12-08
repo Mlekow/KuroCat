@@ -56,3 +56,23 @@ Windows 10/11; unsupported platforms still have the original main window.
 Exit the old KuroCat from its tray before launching. Extract both the executable
 and WebView2Loader.dll to a fresh directory, not over an installed copy. This is
 an unsigned portable build and requires Microsoft Edge WebView2 Runtime.
+
+## Windows packages from the fork
+
+Pushes to `feat/multi-cat-windows-release` build an unsigned NSIS x64 installer
+on GitHub Actions. In that run's **Artifacts**, download
+`kurocat-multicat-windows-x64-unsigned`; it contains the installer and a
+SHA-256 file. These are test builds, not public releases. Windows SmartScreen may
+warn about unsigned software. The platform build is not a desktop interaction test.
+
+When a release is approved, push a dedicated tag such as `multi-cat-v5.2.2-rc.1`
+on this branch. The version must match the Tauri package version. The tag run
+creates only a draft GitHub Release with the verified build outputs; publishing
+it is a separate manual decision. Do not use upstream's `v*` release tags in
+the fork. The release workflow uses no SignPath or personal credentials.
+
+The built-in updater still references upstream. Do not use it to update this
+fork; install a verified fork package instead. The upstream app and this fork
+can share Windows profile data, so test upgrades in a disposable profile first.
+Community accessory importing/equipping remains a main-cat operation in this
+rebase; companions must not inherit that mutable equipment even with the same skin.

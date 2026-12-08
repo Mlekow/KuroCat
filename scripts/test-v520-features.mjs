@@ -128,7 +128,7 @@ test('knittingState: monotonic merge, sticky one-time bubble dismiss, unlock tra
 
   // Stale external broadcast with lower totalSeconds, unlocked=false, bubbleDismissed=false
   // MUST NOT regress totalSeconds, sessionsCount, santaHatUnlocked, or santaHatBubbleDismissed,
-  // while still honoring explicit wearSantaHat toggle!
+  // or unequip a reward the incoming save has never unlocked.
   const afterStaleToggleOff = knitting.mergeKnittingPersisted(dismissed, {
     totalSeconds: 1200,
     sessionsCount: 1,
@@ -140,7 +140,13 @@ test('knittingState: monotonic merge, sticky one-time bubble dismiss, unlock tra
   assert.equal(afterStaleToggleOff.sessionsCount, 4);
   assert.equal(afterStaleToggleOff.santaHatUnlocked, true);
   assert.equal(afterStaleToggleOff.santaHatBubbleDismissed, true);
-  assert.equal(afterStaleToggleOff.wearSantaHat, false);
+  assert.equal(afterStaleToggleOff.wearSantaHat, true);
+  const afterExplicitToggleOff = knitting.mergeKnittingPersisted(afterStaleToggleOff, {
+    santaHatUnlocked: true,
+    wearSantaHat: false,
+  });
+  assert.equal(afterExplicitToggleOff.wearSantaHat, false);
+  assert.equal(afterExplicitToggleOff.santaHatBubbleDismissed, true);
 
   // Toggle wearSantaHat back on & verify localStorage persistence round-trip
   const store = new Map();

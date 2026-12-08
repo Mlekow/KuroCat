@@ -1,0 +1,116 @@
+name: Windows x64 (multi-cat)
+on:
+  push:
+    branches:
+      - feat/multi-cat-windows-release
+    tags:
+      - 'multi-cat-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'Mlekow/KuroCat'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^multi-cat-v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Expected a multi-cat-vX.Y.Z tag."
+          }
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -notmatch ('^multi-cat-v' + [regex]::Escape($version) + '($|-)')) {
+            throw "Tag does not match Tauri version $version."
+          }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/feat/multi-cat-windows-release
+          if ($LASTEXITCODE -ne 0) { throw 'Tag must point to this fork’s Windows release branch history.' }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Prepare Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup override set stable
+      - run: npm ci
+      - name: Run 2D renderer regressions
+        run: node scripts/test-cat2d-math.mjs
+      - name: Run wardrobe and core regressions
+        run: node scripts/test-v520-features.mjs
+
+      - name: Build unsigned NSIS installer
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Verify package and write SHA-256
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -File -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw "Expected one NSIS installer, found $($files.Count)." }
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $sha = $env:GITHUB_SHA.Substring(0, 12)
+          $name = "KuroCat-MultiCat-$version-$sha-windows-x64-unsigned-setup.exe"
+          New-Item -ItemType Directory -Path release-out -Force | Out-Null
+          $path = Join-Path release-out $name
+          Copy-Item -LiteralPath $files[0].FullName -Destination $path
+          $stream = [IO.File]::OpenRead((Resolve-Path $path).Path)
+          try {
+            if ($stream.Length -lt 65536 -or $stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) {
+              throw 'Output is not a Windows installer executable.'
+            }
+          } finally {
+            $stream.Dispose()
+          }
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$path.sha256" -Encoding ascii -Value "$hash  $name"
+          Get-Item -LiteralPath $path | Select-Object Name, Length
+          Write-Host "SHA256 $hash"
+
+      - name: Upload Windows installer and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-multicat-windows-x64-unsigned
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 30
+
+  draft-release:
+    if: github.repository == 'Mlekow/KuroCat' && github.ref_type == 'tag' && startsWith(github.ref_name, 'multi-cat-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kurocat-multicat-windows-x64-unsigned
+          path: release-out
+      - name: Create draft with verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-out
+          shopt -s nullglob
+          installers=( *-setup.exe )
+          sumfiles=( *-setup.exe.sha256 )
+          [[ ${#installers[@]} == 1 && ${#sumfiles[@]} == 1 ]]
+          sha256sum --check -- "${sumfiles[0]}"
+          gh release create "$RELEASE_TAG" "${installers[0]}" "${sumfiles[0]}" \
+            --verify-tag --draft --title "KuroCat MultiCat $RELEASE_TAG" \
+            --notes "Unsigned Windows x64 installer. Verify the attached SHA-256 before testing."

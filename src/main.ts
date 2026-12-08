@@ -4252,8 +4252,8 @@ async function bootstrap(): Promise<void> {
         supported: false,
         elevated: false,
       })),
-      invoke<unknown>('get_fishing_state').catch(() => null),
-      invoke<unknown>('get_knitting_state').catch(() => null),
+      companionWindow ? Promise.resolve(null) : invoke<unknown>('get_fishing_state').catch(() => null),
+      companionWindow ? Promise.resolve(null) : invoke<unknown>('get_knitting_state').catch(() => null),
     ]);
     wardrobeState = loadedWardrobe ?? wardrobeState;
     settings = desktopSettings(loadedSettings);
@@ -4298,12 +4298,14 @@ async function bootstrap(): Promise<void> {
         ? mergeKnittingPersisted(normalizeKnittingPersisted(loadedKnitting), knittingPersisted)
         : normalizeKnittingPersisted(loadedKnitting);
     }
-    progressHydrated = true;
-    saveFishingSnapshot(fishingSnapshot);
-    saveKnittingPersisted(knittingPersisted);
-    if (isTauriRuntime) {
-      void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
-      void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+    if (!companionWindow) {
+      progressHydrated = true;
+      saveFishingSnapshot(fishingSnapshot);
+      saveKnittingPersisted(knittingPersisted);
+      if (isTauriRuntime) {
+        void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
+        void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+      }
     }
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
       list.filter(

@@ -15,7 +15,7 @@ async function mock(page, label, scope, profiles=fixture.initial, options={}) {
   await page.addInitScript(({ label, scope, profiles, options, catalog }) => {
     let cb=0;
     const handlers=new Map(), events=new Map(), calls=[];
-    const settings={language:'en-US',catBreed:'black',scale:options.scale ?? 1,
+    const settings={language:'en-US',catBreed:options.mainSkin ?? 'black',scale:options.scale ?? 1,
       renderMode:options.mode ?? '2d',keyboardLayout:options.layout ?? '65',keyboardOrientation:'cat',
       tailKeyIds:[],showKeyBubbles:true,soundEnabled:false,privacyPasswordGuard:true};
     const state={scope,profiles,settings,privacy:!!options.privacy,fail:null,nextId:10};
@@ -26,6 +26,8 @@ async function mock(page, label, scope, profiles=fixture.initial, options={}) {
     ctx.fillRect(0, 0, 24, 24);
     const texture = green.toDataURL();
     const accessories = {headTop:null,face:null,neck:null};
+    const community = {headTop:{id:'community-main',name:'Desktop sticker',shortCode:'KCA-demo'}};
+    if (options.community) accessories.communitySlotMeta = community;
     const wardrobe = {
       activeAccessories: accessories, activeAssetSkinId: 'main-only-sticker',
       importedSkins: options.wardrobe ? [{id:'custom',hasCustomParts2D:true,accessories,importedAt:1}] : [],
@@ -254,6 +256,29 @@ async function wardrobeChecks(browser){
   console.log('PASS imported wardrobe texture draws on the selected companion after reload, without inheriting the main asset');
   await Promise.all([main.close(),companion.close()]);
 }
+
+async function communityIsolationChecks(browser){
+  const main=await browser.newPage();
+  const companion=await browser.newPage();
+  const cats=[{id:8,skin:'custom',visible:true,sizePercent:100,renderMode:'2d'}];
+  const state={wardrobe:true,community:true,mainSkin:'custom'};
+  const errors=[await mock(main,'main',null,cats,state),await mock(companion,'companion-cat-8',null,cats,state)];
+  await Promise.all([main.goto(base+'/index.html'),companion.goto(base+'/index.html')]);
+  await until(main,()=>testCalls.some(x=>x.cmd==='get_wardrobe_accessory_spec'&&x.args.id==='community-main'));
+  for(let i=0;i<2;i++){
+    await until(companion,()=>testCalls.some(x=>x.cmd==='get_wardrobe_skin_assets'&&x.args.id==='custom'));
+    await until(companion,()=>testCalls.some(x=>x.cmd==='plugin:event|listen'&&x.args.event==='kuro-wardrobe'));
+    const calls=await companion.evaluate(()=>testCalls.map(x=>x.cmd));
+    for(const cmd of ['get_wardrobe_accessory_spec','get_fishing_state','get_knitting_state','sync_fishing_state','sync_knitting_state']){
+      assert(!calls.includes(cmd),`Companion unexpectedly called ${cmd}`);
+    }
+    if(i===0) await companion.reload();
+  }
+  for(const e of errors) assert.deepEqual(e,[]);
+  console.log('PASS same-skin companion never loads main-only community equipment or writes shared progress across reload');
+  await Promise.all([main.close(),companion.close()]);
+}
+
 (async()=>{
   const path=process.env.CHROMIUM_PATH;
   const executable=process.env.CHROMIUM_EXECUTABLE;
@@ -265,5 +290,5 @@ async function wardrobeChecks(browser){
     config={...config,executablePath:await packed.executablePath(),args:packed.args};
   }
   const browser=await chromium.launch(config);
-  try{await menuChecks(browser);await renderChecks(browser);await wardrobeChecks(browser);} finally{await browser.close();}
+  try{await menuChecks(browser);await renderChecks(browser);await wardrobeChecks(browser);await communityIsolationChecks(browser);} finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
