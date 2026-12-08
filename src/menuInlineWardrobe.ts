@@ -65,6 +65,10 @@ export interface InlineWardrobeHost {
   isTauri: () => boolean;
   getCatBreed: () => string;
   getRenderMode: () => '2d' | '3d';
+  getCompanionId?: () => number | null;
+  applyCompanionSkin?: (cat: number, skin: string) => Promise<void>;
+  saveCompanionOutfit?: (cat: number, skin: string, mode: '2d' | '3d', loadout: AccessoryLoadout, assetOwnerId: string | null) => Promise<WardrobeState>;
+
   onAppliedSkin?: (nextSettings: unknown, nextWardrobe: WardrobeState) => void;
   onRefreshRequested?: () => Promise<void>;
 }
@@ -360,17 +364,31 @@ function getSlotLabelAndMeta(slot: AccessoryTabSlot): { name: string; def?: Acce
   return { name: def?.name || id || SLOT_LABELS[slot], def, isCustom: false };
 }
 
+function captureOutfitTarget() {
+  return { id: host?.getCompanionId?.() ?? null, skin: host?.getCatBreed() || 'black', mode: getActiveDim() };
+}
+
+async function persistOutfit(
+  target: ReturnType<typeof captureOutfitTarget>, accessories: AccessoryLoadout, assetSkinId?: string | null,
+): Promise<WardrobeState> {
+  if (target.id !== null) {
+    if (!host?.saveCompanionOutfit) throw new Error('No scoped outfit editor.');
+    return host.saveCompanionOutfit(target.id, target.skin, target.mode, accessories, assetSkinId ?? null);
+  }
+  if (host?.getCompanionId?.() != null) throw new Error('The active cat changed.');
+  return invoke<WardrobeState>('set_active_wardrobe_accessories', { accessories, assetSkinId, persistToSkin: true });
+}
+
 function commitAdjustedAccessories(immediate: boolean): void {
+  const target = captureOutfitTarget();
+  const accessories = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
+  const owner = wardrobe.activeAssetSkinId ?? null;
   const run = async () => {
     adjCommitTimer = null;
     if (!host?.isTauri()) return;
     try {
-      const nextW = await invoke<WardrobeState>('set_active_wardrobe_accessories', {
-        accessories: wardrobe.activeAccessories || createEmptyLoadout(),
-        assetSkinId: wardrobe.activeAssetSkinId ?? null,
-        persistToSkin: true,
-      });
-      wardrobe = nextW;
+      const nextW = await persistOutfit(target, accessories, owner);
+      if ((host?.getCompanionId?.() ?? null) === target.id) wardrobe = nextW;
     } catch (err) {
       console.error('Failed to commit adjusted accessories:', err);
     }
@@ -584,12 +602,9 @@ async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise
 
   if (!host?.isTauri()) return;
   try {
-    const saved = await invoke<WardrobeState>('set_active_wardrobe_accessories', {
-      accessories: next,
-      assetSkinId: nextAssetSkinId,
-      persistToSkin: true,
-    });
-    wardrobe = saved;
+    const target = captureOutfitTarget();
+    const saved = await persistOutfit(target, next, nextAssetSkinId);
+    if ((host?.getCompanionId?.() ?? null) === target.id) wardrobe = saved;
     syncInlineWardrobe();
   } catch (err) {
     console.error('Failed to toggle accessory:', err);
@@ -637,6 +652,8 @@ async function editImportedSkinInStudio(imp: WardrobeImportedSkin): Promise<void
 
 async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTMLElement | null): Promise<void> {
   if (!inputEl) return;
+  const originalScope = host?.getCompanionId?.() ?? null;
+  const stillScoped = () => (host?.getCompanionId?.() ?? null) === originalScope;
   const raw = inputEl.value.trim();
   if (!raw) {
     showStatus(statusEl, '请先粘贴皮肤码（KC2D-/KC3D-）或饰品码（KCA-）', 'err');
@@ -685,14 +702,23 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
       'info',
     );
     try {
+      if (!stillScoped()) return;
       const res = await invoke<{ accessory: WardrobeImportedAccessory; wardrobe: WardrobeState }>(
         'import_wardrobe_accessory',
         {
           payload,
-          equip: shouldEquip,
+          equip: shouldEquip && originalScope === null,
         },
       );
-      wardrobe = res.wardrobe;
+      if (!stillScoped()) return;
+      if (originalScope !== null) {
+        await host.onRefreshRequested?.();
+        if (!stillScoped()) return;
+        const item = wardrobe.importedAccessories.find((a) => a.accessoryId === res.accessory.accessoryId && accessoryMatchesDim(a, curDim));
+        if (shouldEquip && item && !isAccessoryWorn(item)) await toggleImportedAccessory(item);
+      } else {
+        wardrobe = res.wardrobe;
+      }
       inputEl.value = '';
       if (inlineAccCollapsed) setInlineAccCollapsed(false);
       syncInlineWardrobe();
@@ -734,10 +760,17 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
       inputEl.value = '';
       return;
     }
+    if (!stillScoped()) return;
     const res = await invoke<{ skin: WardrobeImportedSkin; wardrobe: WardrobeState }>('import_wardrobe_skin', {
-      payload: pkg,
+      payload: pkg, activate: originalScope === null,
     });
-    wardrobe = res.wardrobe;
+    if (!stillScoped()) return;
+    if (originalScope !== null) {
+      if (!host.applyCompanionSkin) throw new Error('No scoped skin editor.');
+      await host.applyCompanionSkin(originalScope, res.skin.id);
+    } else {
+      wardrobe = res.wardrobe;
+    }
     inputEl.value = '';
     if (inlineSkinsCollapsed) setInlineSkinsCollapsed(false);
     showStatus(statusEl, `已导入并穿戴「${res.skin.name}」`, 'ok');
@@ -822,6 +855,12 @@ function renderImportedSkins(): void {
     mainBtn.addEventListener('click', async () => {
       if (!host?.isTauri()) return;
       try {
+        const target = host.getCompanionId?.() ?? null;
+        if (target !== null) {
+          if (!host.applyCompanionSkin) throw new Error('No scoped skin editor.');
+          await host.applyCompanionSkin(target, imp.id);
+          return;
+        }
         const [nextSettings, nextWardrobe] = await invoke<[unknown, WardrobeState]>('apply_wardrobe_skin', {
           id: imp.id,
         });
@@ -1132,12 +1171,9 @@ export function initInlineWardrobe(h: InlineWardrobeHost): void {
     syncInlineWardrobe();
     if (!host?.isTauri()) return;
     try {
-      const saved = await invoke<WardrobeState>('set_active_wardrobe_accessories', {
-        accessories: nextAcc,
-        assetSkinId: wardrobe.activeAssetSkinId ?? null,
-        persistToSkin: true,
-      });
-      wardrobe = saved;
+      const target = captureOutfitTarget();
+      const saved = await persistOutfit(target, nextAcc, wardrobe.activeAssetSkinId);
+      if ((host?.getCompanionId?.() ?? null) === target.id) wardrobe = saved;
       syncInlineWardrobe();
     } catch (err) {
       console.error('Failed to clear accessories:', err);

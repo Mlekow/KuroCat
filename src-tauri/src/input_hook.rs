@@ -1204,6 +1204,9 @@ pub fn start_global_hooks(app: AppHandle) {
                 GLOBAL_MOUSE_EMIT_MS.store(monotonic_ms(), Ordering::Relaxed);
             }
             crate::obs::broadcast_input(&ev);
+            // One capture hook and the same privacy-filtered stream; never send to the menu.
+            #[cfg(windows)]
+            crate::second_cat::dispatch_input(app, &ev);
             #[cfg(target_os = "macos")]
             {
                 // Dispatch directly via cached `WebviewWindow::eval(&self)` on macOS to bypass

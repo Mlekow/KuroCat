@@ -1,4 +1,4 @@
-import type { CompanionProfile } from './companionProfile';
+import { companionWardrobeState, type CompanionProfile, type CompanionWardrobeLoadout } from './companionProfile';
 import './style.css';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
@@ -40,6 +40,7 @@ import {
   KNITTING_TARGET_SECONDS,
   loadKnittingPersisted,
   mergeKnittingPersisted,
+  normalizeKnittingPersisted,
   saveKnittingPersisted,
   type KnittingPersistedState,
 } from './knittingState';
@@ -139,6 +140,7 @@ interface AdminStatus {
 
 interface PetRuntimeStatus {
   visible: boolean;
+  groupVisible?: boolean;
   pausedGuard: boolean;
   companionsSupported?: boolean;
 }
@@ -387,6 +389,7 @@ const knittingChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
 
 function refreshKnittingStateFromStorage(): void {
+  if (inTauriMode && menuCompanionId !== null) return;
   knittingState = mergeKnittingPersisted(knittingState, loadKnittingPersisted());
   syncSantaHatUI();
   syncInteractCollapseUI();
@@ -395,7 +398,7 @@ function refreshKnittingStateFromStorage(): void {
 if (knittingChannel) {
   knittingChannel.onmessage = (ev) => {
     const msg = ev.data as { type?: string; state?: unknown } | null;
-    if (msg?.type === 'set-state' && msg.state) {
+    if ((!inTauriMode || menuCompanionId === null) && msg?.type === 'set-state' && msg.state) {
       knittingState = mergeKnittingPersisted(knittingState, msg.state);
       syncSantaHatUI();
       syncInteractCollapseUI();
@@ -419,6 +422,12 @@ if (typeof window !== 'undefined') {
 }
 
 function broadcastKnittingState(state: KnittingPersistedState): void {
+  if (inTauriMode && menuCompanionId !== null) {
+    knittingState = state;
+    void invoke('set_companion_knitting_from_menu', { id: menuCompanionId, snapshot: state })
+      .catch(console.warn);
+    return;
+  }
   const merged = mergeKnittingPersisted(loadKnittingPersisted(), state);
   knittingState = merged;
   saveKnittingPersisted(merged);
@@ -431,7 +440,7 @@ function broadcastKnittingState(state: KnittingPersistedState): void {
 
 function syncSantaHatUI(): void {
   const unlocked = Boolean(knittingState.santaHatUnlocked);
-  const isNaiwa = settings.catBreed === 'naiwa';
+  const isNaiwa = (activeMenuCompanion()?.skin ?? settings.catBreed) === 'naiwa';
   // Keep the handmade Santa Hat completely hidden (surprise!) until the cat finishes knitting it.
   const label = t('menu.santa_hat_label');
   if (santaHatRowLabelEl) santaHatRowLabelEl.textContent = label;
@@ -918,7 +927,7 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
       }
       break;
     case 'feed-treat':
-      if (isNonCatBreedId(settings.catBreed)) break;
+      if (isNonCatBreedId(activeMenuCompanion()?.skin ?? settings.catBreed)) break;
       if (fishingState.treatBag[cmd.flavor] >= 1) {
         fishingState.treatBag[cmd.flavor] -= 1;
         settings.treatFedCount = (settings.treatFedCount ?? 0) + 1;
@@ -949,7 +958,7 @@ async function sendFishingCommand(cmd: FishingMenuCommand): Promise<void> {
     return;
   }
   try {
-    await invoke('fishing_command_from_menu', { cmd });
+    await invoke('fishing_command_from_menu', { cmd, companionId: menuCompanionId });
   } catch (err) {
     console.warn('Fishing command failed:', cmd, err);
   }
@@ -994,7 +1003,7 @@ function syncCustomBilingualLabels(): void {
 }
 
 function syncFishingUI(): void {
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const isDafeiyu = (activeMenuCompanion()?.skin ?? settings.catBreed) === 'dafeiyu';
   const activeFlavor: FishingTreatFlavor = normalizeTreatFlavor(settings.treatFlavor);
 
   if (tabFishingLiveDotEl) {
@@ -1016,7 +1025,7 @@ function syncFishingUI(): void {
   if (crownRowEl) {
     crownRowEl.classList.toggle('hidden', !showCrownRow);
   }
-  if (settings.catBreed === 'naiwa') {
+  if ((activeMenuCompanion()?.skin ?? settings.catBreed) === 'naiwa') {
     document
       .getElementById('style-card')
       ?.classList.toggle('hidden', !showCrownRow && !knittingState.santaHatUnlocked);
@@ -1167,7 +1176,7 @@ function syncFishingUI(): void {
   }
 
   // Feed action button (strictly disabled for non-cat characters such as Naiwa & DaFeiYu!)
-  const isNonCat = isNonCatBreedId(settings.catBreed);
+  const isNonCat = isNonCatBreedId(activeMenuCompanion()?.skin ?? settings.catBreed);
   const selectedStock = fishingState.treatBag[activeFlavor] + fishingState.ingredients[activeFlavor];
   const canFeed = !isNonCat && selectedStock >= 1;
   if (btnFeedTreatEl) {
@@ -1215,11 +1224,11 @@ function syncInteractCollapseUI(): void {
           : 'menu.kb_65_short';
   if (styleSummaryPillEl) {
     const modeLabel =
-      settings.renderMode === '2d' || settings.catBreed === 'dafeiyu'
+      (activeMenuCompanion()?.renderMode ?? settings.renderMode) === '2d' || (activeMenuCompanion()?.skin ?? settings.catBreed) === 'dafeiyu'
         ? t('menu.render_2d_short')
         : t('menu.render_3d_short');
     const extras: string[] = [];
-    if (!isNonCatBreedId(settings.catBreed)) {
+    if (!isNonCatBreedId(activeMenuCompanion()?.skin ?? settings.catBreed)) {
       if (settings.headphoneMode === 'on') extras.push('🎧');
     }
     if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
@@ -1318,6 +1327,7 @@ let companionsLoaded = false;
 let menuCompanionId: number | null = null;
 let menuOpenVersion = 0;
 let confirmingRemoveId: number | null = null;
+let confirmingManagerRemoveId: number | null = null;
 const activeMenuCompanion = () => companionProfiles.find((p) => p.id === menuCompanionId);
 
 function flushPendingNameTag(): void {
@@ -1332,7 +1342,10 @@ function setMenuScope(id: number | null): void {
   flushPendingNameTag();
   menuCompanionId = id;
   confirmingRemoveId = null;
+  confirmingManagerRemoveId = null;
   sliderDragging = false;
+  opacitySliderDragging = false;
+  volumeSliderDragging = false;
   shouldScrollActiveBreed = true;
 }
 
@@ -1368,13 +1381,24 @@ function queueTagEdit(
   }).catch(console.warn);
 }
 
+let sharedWardrobeForMenu: WardrobeState | null = null;
+function scopedWardrobeForMenu(state: WardrobeState): WardrobeState {
+  const pet = activeMenuCompanion();
+  if (menuCompanionId === null) return state;
+  const skin = pet?.skin ?? 'ragdoll';
+  const mode = skin === 'naiwa' ? '3d' : skin === 'dafeiyu' ? '2d' : (pet?.renderMode ?? settings.renderMode ?? '3d');
+  return companionWardrobeState(state, pet, skin, mode);
+}
+function setMenuSharedWardrobe(state: WardrobeState): void {
+  sharedWardrobeForMenu = state;
+  setInlineWardrobeState(scopedWardrobeForMenu(state));
+}
+
 function renderMenuScope(): void {
   const profile = activeMenuCompanion();
-  // Import/equip commands from upstream wardrobe mutate the main pet.
-  // Companions select an imported shared-catalog skin in the normal picker.
   const wardrobeStrip = document.getElementById('inline-wardrobe-strip');
-  wardrobeStrip?.classList.toggle('companion-main-only', menuCompanionId !== null);
-  if (wardrobeStrip) wardrobeStrip.inert = menuCompanionId !== null;
+  if (wardrobeStrip) wardrobeStrip.inert = menuCompanionId !== null && !profile;
+  if (sharedWardrobeForMenu) setInlineWardrobeState(scopedWardrobeForMenu(sharedWardrobeForMenu));
   const actions = document.getElementById('companion-quick-actions');
   const add = document.querySelector<HTMLButtonElement>('#companion-quick-add');
   const remove = document.querySelector<HTMLButtonElement>('#companion-quick-remove');
@@ -1482,9 +1506,33 @@ function renderCompanionManager(): void {
       remove.type = 'button';
       remove.className = 'sub-action-btn';
       remove.disabled = companionsBusy;
-      remove.textContent = t('menu.companion_remove');
-      remove.addEventListener('click', () => void changeCompanions({ action: 'remove', id: profile.id }));
+      const confirming = confirmingManagerRemoveId === profile.id;
+      remove.textContent = t(confirming ? 'menu.companion_confirm_remove' : 'menu.companion_remove');
+      remove.addEventListener('click', () => {
+        if (confirmingManagerRemoveId !== profile.id) {
+          confirmingManagerRemoveId = profile.id;
+          renderCompanionManager();
+          document.getElementById(`companion-cancel-${profile.id}`)?.focus();
+          return;
+        }
+        confirmingManagerRemoveId = null;
+        void changeCompanions({ action: 'remove', id: profile.id });
+      });
+      remove.id = `companion-remove-${profile.id}`;
       controls.append(toggle, remove);
+      if (confirming) {
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.id = `companion-cancel-${profile.id}`;
+        cancel.className = 'sub-action-btn';
+        cancel.textContent = t('menu.companion_cancel_remove');
+        cancel.addEventListener('click', () => {
+          confirmingManagerRemoveId = null;
+          renderCompanionManager();
+          document.getElementById(remove.id)?.focus();
+        });
+        controls.append(cancel);
+      }
     }
     row.append(name, controls);
     rows.append(row);
@@ -1494,7 +1542,7 @@ function renderCompanionManager(): void {
 }
 
 async function changeCompanions(
-  command: { action: 'add' | 'set' | 'remove' | 'reset'; id?: number; skin?: string; visible?: boolean; sizePercent?: number; keyboardLayout?: KeyboardLayoutId; renderMode?: '2d' | '3d'; collarColor?: string; nameTag?: {skin: string; entry: CatNameTagEntry} },
+  command: { action: 'add' | 'set' | 'remove' | 'reset'; id?: number; skin?: string; visible?: boolean; sizePercent?: number; keyboardLayout?: KeyboardLayoutId; renderMode?: '2d' | '3d'; collarColor?: string; nameTag?: {skin: string; entry: CatNameTagEntry}; wardrobeEdit?: {skin: string; mode: '2d' | '3d'; loadout: CompanionWardrobeLoadout} },
 ): Promise<boolean> {
   if (companionsBusy || !companionsLoaded) return false;
   companionsBusy = true;
@@ -1523,14 +1571,16 @@ async function changeCompanions(
 
 function syncPetRuntimeUI(): void {
   const companion = activeMenuCompanion();
-  setToggleSwitch('sw-pet-visible', (menuCompanionId === null ? petRuntimeStatus.visible : Boolean(companion?.visible)) && !petRuntimeStatus.pausedGuard);
+  const groupVisible = petRuntimeStatus.groupVisible ?? petRuntimeStatus.visible;
+  const selectedVisible = menuCompanionId === null ? petRuntimeStatus.visible : Boolean(companion?.visible) && groupVisible;
+  setToggleSwitch('sw-pet-visible', selectedVisible && !petRuntimeStatus.pausedGuard);
   setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
   syncInteractCollapseUI();
   renderCompanionManager();
   renderMenuScope();
 
   if (petStatusBannerEl) {
-    const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
+    const showBanner = petRuntimeStatus.pausedGuard || !(menuCompanionId === null ? petRuntimeStatus.visible : groupVisible);
     petStatusBannerEl.classList.toggle('hidden', !showBanner);
     petStatusBannerEl.classList.toggle('is-paused', petRuntimeStatus.pausedGuard);
     if (petStatusTextEl) {
@@ -2373,7 +2423,9 @@ async function bootstrap(): Promise<void> {
           void applySettingsPatch({ alwaysOnTop: !settings.alwaysOnTop });
           break;
         case 'restore-pet-status':
-          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', { visible: true })
+          void invoke<PetRuntimeStatus>(menuCompanionId === null && petRuntimeStatus.companionsSupported &&
+            petRuntimeStatus.groupVisible !== false && !petRuntimeStatus.pausedGuard
+            ? 'set_main_visibility_from_menu' : 'set_pet_visible_from_menu', { visible: true })
             .then((next) => {
               petRuntimeStatus = next;
               syncPetRuntimeUI();
@@ -2387,7 +2439,7 @@ async function bootstrap(): Promise<void> {
             break;
           }
           const currentlyVisible = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
-          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', {
+          void invoke<PetRuntimeStatus>(petRuntimeStatus.companionsSupported ? 'set_main_visibility_from_menu' : 'set_pet_visible_from_menu', {
             visible: !currentlyVisible,
           })
             .then((next) => {
@@ -2468,7 +2520,7 @@ async function bootstrap(): Promise<void> {
           void invoke('open_wardrobe_window').catch(() => {});
           break;
         case 'open-tail-picker':
-          void invoke('open_tail_picker_from_menu');
+          void invoke('open_tail_picker_from_menu', { companionId: menuCompanionId });
           break;
         case 'toggle-fishing':
           void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
@@ -2482,7 +2534,7 @@ async function bootstrap(): Promise<void> {
           break;
         }
         case 'feed-treat': {
-          if (isNonCatBreedId(settings.catBreed)) break;
+          if (isNonCatBreedId(activeMenuCompanion()?.skin ?? settings.catBreed)) break;
           const flavor = normalizeTreatFlavor(settings.treatFlavor);
           if (fishingState.treatBag[flavor] >= 1 || fishingState.ingredients[flavor] >= 1) {
             void sendFishingCommand({ action: 'feed-treat', flavor });
@@ -2910,13 +2962,32 @@ async function bootstrap(): Promise<void> {
   inTauriMode = inTauri;
   initInlineWardrobe({
     isTauri: () => inTauriMode,
-    getCatBreed: () => settings.catBreed || 'black',
-    getRenderMode: () => (isWin7UlwMode || settings.renderMode === '2d' ? '2d' : '3d'),
+    getCompanionId: () => menuCompanionId,
+    getCatBreed: () => activeMenuCompanion()?.skin ?? (settings.catBreed || 'black'),
+    getRenderMode: () => {
+      const pet = activeMenuCompanion();
+      if (isWin7UlwMode || pet?.skin === 'dafeiyu') return '2d';
+      if (pet?.skin === 'naiwa') return '3d';
+      return (pet?.renderMode ?? settings.renderMode) === '2d' ? '2d' : '3d';
+    },
+    applyCompanionSkin: async (id, skin) => {
+      if (menuCompanionId !== id || !await changeCompanions({ action: 'set', id, skin })) {
+        throw new Error('The companion skin could not be changed.');
+      }
+    },
+    saveCompanionOutfit: async (id, skin, mode, accessories, assetOwnerId) => {
+      if (menuCompanionId !== id || !sharedWardrobeForMenu ||
+          !await changeCompanions({ action: 'set', id, wardrobeEdit: { skin, mode, loadout: { accessories, assetOwnerId } } })) {
+        throw new Error('The companion outfit could not be saved.');
+      }
+      if (menuCompanionId !== id) throw new Error('The active cat changed.');
+      return scopedWardrobeForMenu(sharedWardrobeForMenu);
+    },
     onAppliedSkin: (nextSettings, nextWardrobe) => {
       if (nextSettings && typeof nextSettings === 'object') {
         settings = nextSettings as AppSettings;
       }
-      setInlineWardrobeState(nextWardrobe);
+      setMenuSharedWardrobe(nextWardrobe);
       syncUI();
     },
     onRefreshRequested: async () => {
@@ -2935,13 +3006,13 @@ async function bootstrap(): Promise<void> {
               (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
           );
         }
-        if (latestWardrobe) setInlineWardrobeState(latestWardrobe);
+        if (latestWardrobe) setMenuSharedWardrobe(latestWardrobe);
         syncUI();
       } catch {}
     },
   });
   if (loadedWardrobeState) {
-    setInlineWardrobeState(loadedWardrobeState);
+    setMenuSharedWardrobe(loadedWardrobeState);
   }
   document.getElementById('companion-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
   document.getElementById('companion-quick-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
@@ -3185,9 +3256,16 @@ async function bootstrap(): Promise<void> {
     const commitSliderOpacity = () => {
       opacitySliderDragging = false;
       const nextOpacity = Math.max(0.2, Math.min(1.0, Number(opacitySliderEl.value) / 100));
-      void applySettingsPatch({ opacity: nextOpacity });
+      void applySettingsPatch({ opacity: nextOpacity }).finally(() => {
+        void invoke('preview_opacity', { opacity: null }).catch(() => {});
+      });
     };
     opacitySliderEl.addEventListener('change', commitSliderOpacity);
+    opacitySliderEl.addEventListener('pointercancel', () => {
+      opacitySliderDragging = false;
+      updateOpacitySliderVisual(settings.opacity ?? 1);
+      void invoke('preview_opacity', { opacity: null }).catch(() => {});
+    });
     opacitySliderEl.addEventListener('pointerup', () => {
       opacitySliderDragging = false;
     });
@@ -3221,6 +3299,13 @@ async function bootstrap(): Promise<void> {
       void applySettingsPatch({ soundVolume: nextVol, soundMuted: nextMuted });
     };
     volumeSliderEl.addEventListener('change', commitSliderVolume);
+    volumeSliderEl.addEventListener('pointercancel', () => {
+      volumeSliderDragging = false;
+      const volume = normalizeVolume(settings.soundVolume);
+      const muted = Boolean(settings.soundMuted);
+      updateVolumeSliderVisual(volume, muted);
+      void invoke('preview_sound_volume', { volume, muted }).catch(() => {});
+    });
     volumeSliderEl.addEventListener('pointerup', () => {
       volumeSliderDragging = false;
     });
@@ -3286,14 +3371,26 @@ async function bootstrap(): Promise<void> {
 
   await listen<WardrobeState>('kuro-wardrobe', (ev) => {
     if (ev.payload) {
-      setInlineWardrobeState(ev.payload);
+      setMenuSharedWardrobe(ev.payload);
       renderBreedPills();
     }
   });
 
   await listen<FishingSnapshot>('kuro-fishing-state', (ev) => {
+    if (menuCompanionId !== null) return;
     applyFishingSnapshot(ev.payload);
     syncFishingUI();
+  });
+  await listen<{ id: number; snapshot: FishingSnapshot }>('kuro-companion-fishing-state', (ev) => {
+    if (ev.payload.id !== menuCompanionId) return;
+    applyFishingSnapshot(ev.payload.snapshot);
+    syncFishingUI();
+  });
+  await listen<{ id: number; snapshot: KnittingPersistedState }>('kuro-companion-knitting-state', (ev) => {
+    if (ev.payload.id !== menuCompanionId) return;
+    knittingState = normalizeKnittingPersisted(ev.payload.snapshot);
+    syncSantaHatUI();
+    syncInteractCollapseUI();
   });
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
@@ -3347,6 +3444,7 @@ async function bootstrap(): Promise<void> {
         latestRuntime,
         latestDisplays,
         latestFishing,
+        latestKnitting,
         latestCompanions,
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
@@ -3360,6 +3458,7 @@ async function bootstrap(): Promise<void> {
           () => displaySelectorState,
         ),
         invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+        id === null ? Promise.resolve(null) : invoke<KnittingPersistedState | null>('get_knitting_state').catch(() => null),
         petRuntimeStatus.companionsSupported
           ? invoke<CompanionProfile[]>('get_companion_profiles').catch(() => companionProfiles)
           : Promise.resolve(companionProfiles),
@@ -3367,15 +3466,13 @@ async function bootstrap(): Promise<void> {
       if (version !== menuOpenVersion) return;
       companionProfiles = latestCompanions;
       settings = latestSettings;
-      knittingState = loadKnittingPersisted();
+      knittingState = id === null ? loadKnittingPersisted() : normalizeKnittingPersisted(latestKnitting);
       if (latestWardrobe) {
-        setInlineWardrobeState(latestWardrobe);
+        setMenuSharedWardrobe(latestWardrobe);
       }
       petRuntimeStatus = latestRuntime;
       displaySelectorState = latestDisplays;
-      if (latestFishing) {
-        applyFishingSnapshot(latestFishing);
-      }
+      applyFishingSnapshot(latestFishing ?? cloneDefaultFishingSnapshot());
       // Smart default tab each time menu opens: idle -> Appearance (2-click cat switch); active fishing -> Interact
       switchTab(fishingState.active ? 'interact' : 'appearance');
       recordingPauseHotkey = false;

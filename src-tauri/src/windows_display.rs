@@ -560,6 +560,9 @@ fn apply_display_selection(app: &AppHandle, preferred: Option<String>) {
         save_settings(&settings);
         settings.clone()
     };
+    if updated.windows_display_id.is_some() {
+        crate::second_cat::request_display_move();
+    }
     let _ = refresh_menu(app, &displays);
     let _ = app.emit("kuro-settings", updated);
 }

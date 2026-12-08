@@ -627,6 +627,8 @@ pub struct AppSettings {
     pub scale: f64,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
+    #[serde(default = "default_main_desktop_visible")]
+    pub main_desktop_visible: bool,
     pub always_on_top: bool,
     #[serde(default)]
     pub yield_on_fullscreen: bool,
@@ -711,6 +713,8 @@ pub struct AppSettings {
     pub treat_fed_count: u32,
 }
 
+fn default_main_desktop_visible() -> bool { true }
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -726,6 +730,7 @@ impl Default for AppSettings {
             windows_display_id: None,
             scale: 1.0,
             opacity: default_opacity(),
+            main_desktop_visible: true,
             always_on_top: true,
             yield_on_fullscreen: false,
             click_through_locked: false,

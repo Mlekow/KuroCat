@@ -3,7 +3,7 @@ use crate::config::AppSettings;
 use crate::i18n::{platform_click_through_key, platform_hover_fade_ctrl_key, t, tf};
 use crate::{
     apply_breed_and_save, apply_keyboard_layout_and_save, apply_keyboard_orientation_and_save,
-    apply_scale_and_save, apply_tail_key_mode_and_save, is_pet_visible, reset_window_position,
+    apply_scale_and_save, apply_tail_key_mode_and_save, is_desktop_group_visible, reset_window_position,
     set_pet_always_on_top, set_pet_visible, shutdown_pet_windows, AppState,
 };
 use std::sync::{Mutex, OnceLock};
@@ -1317,7 +1317,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                         set_pause_guard(app, false);
                         set_pet_visible(app, true);
                     } else {
-                        let next_vis = !is_pet_visible(app);
+                        let next_vis = !is_desktop_group_visible(app);
                         if next_vis {
                             let updated = {
                                 let mut s = state.settings.lock().unwrap();
@@ -1376,7 +1376,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                         set_pause_guard(app, false);
                         set_pet_visible(app, true);
                     } else {
-                        let next_vis = !is_pet_visible(app);
+                        let next_vis = !is_desktop_group_visible(app);
                         if next_vis {
                             let updated = {
                                 let mut s = state.settings.lock().unwrap();

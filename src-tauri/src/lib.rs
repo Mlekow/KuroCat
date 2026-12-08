@@ -953,6 +953,14 @@ pub fn is_pet_visible(app: &AppHandle) -> bool {
         .unwrap_or(true)
 }
 
+pub fn is_desktop_group_visible(app: &AppHandle) -> bool {
+    if second_cat::supported() {
+        app.state::<AppState>().desktop_group_visible.load(Ordering::Acquire)
+    } else {
+        is_pet_visible(app)
+    }
+}
+
 #[cfg(windows)]
 fn win_keep_open_menu_above_pet(app: &AppHandle) {
     let state = app.state::<AppState>();
@@ -1070,8 +1078,15 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
         return;
     }
 
+    let main_visible = if second_cat::supported() {
+        let state = app.state::<AppState>();
+        state.desktop_group_visible.store(visible, Ordering::Release);
+        visible && state.settings.lock().unwrap().main_desktop_visible
+    } else {
+        visible
+    };
     if let Some(win) = app.get_webview_window("main") {
-        if visible {
+        if main_visible {
             let _ = win.show();
             #[cfg(target_os = "macos")]
             {
@@ -1123,6 +1138,9 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
     }
     second_cat::set_visible(app, visible);
     let _ = app.emit("kuro-pet-visibility", visible);
+    if visible && !main_visible {
+        let _ = app.emit_to("main", "kuro-pet-visibility", false);
+    }
 }
 
 pub fn set_pet_always_on_top_with_yield(
@@ -1388,6 +1406,7 @@ pub struct AppState {
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
+    pub desktop_group_visible: AtomicBool,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
 }
@@ -2109,6 +2128,7 @@ async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSe
                     patch.y = s.y;
                 }
             }
+            patch.main_desktop_visible = s.main_desktop_visible;
             *s = patch.clone();
             s.clone()
         };
@@ -2900,6 +2920,15 @@ async fn open_context_menu_with_anchor(
 
 fn close_context_menu_inner(app: &AppHandle) {
     second_cat::change_menu_scope(app, 0);
+    if app.state::<AppState>().menu_open.load(Ordering::Acquire) {
+        emit_opacity_preview(app, None);
+        let (volume, muted) = {
+            let state = app.state::<AppState>();
+            let s = state.settings.lock().unwrap();
+            (s.sound_volume, s.sound_muted)
+        };
+        let _ = app.emit("kuro-volume-preview", serde_json::json!({ "volume": volume, "muted": muted }));
+    }
     if let Some(menu_win) = app.get_webview_window("menu") {
         let _ = menu_win.hide();
     }
@@ -3135,6 +3164,7 @@ fn get_wardrobe_accessory_spec(id: String) -> serde_json::Value {
 async fn import_wardrobe_skin(
     app: AppHandle,
     payload: serde_json::Value,
+    activate: Option<bool>,
 ) -> Result<wardrobe::ImportSkinResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -3165,8 +3195,13 @@ async fn import_wardrobe_skin(
         }
         let result = {
             let mut w = state.wardrobe.lock().unwrap();
-            wardrobe::import_skin_package(&mut w, payload)?
+            wardrobe::import_skin_package_with_activation(&mut w, payload, activate.unwrap_or(true))?
         };
+        if activate == Some(false) {
+            let _ = app.emit("kuro-cats", all_cats());
+            let _ = app.emit("kuro-wardrobe", result.wardrobe.clone());
+            return Ok(result);
+        }
 
         let updated_settings = {
             let mut s = state.settings.lock().unwrap();
@@ -3479,6 +3514,7 @@ fn open_plaza_url(url: String) -> Result<(), String> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PetRuntimeStatus {
     visible: bool,
+    group_visible: bool,
     paused_guard: bool,
     companions_supported: bool,
 }
@@ -3503,6 +3539,7 @@ pub struct DisplaySelectorState {
 fn current_pet_runtime_status(app: &AppHandle) -> PetRuntimeStatus {
     PetRuntimeStatus {
         visible: is_pet_visible(app),
+        group_visible: is_desktop_group_visible(app),
         companions_supported: second_cat::supported(),
         paused_guard: app.state::<AppState>().paused_guard.load(Ordering::SeqCst),
     }
@@ -3539,6 +3576,31 @@ fn set_pet_visible_from_menu(app: AppHandle, visible: bool) -> PetRuntimeStatus 
     } else {
         set_pet_visible(&app, false);
     }
+    current_pet_runtime_status(&app)
+}
+
+#[tauri::command]
+fn set_main_visibility_from_menu(app: AppHandle, visible: bool) -> PetRuntimeStatus {
+    if !second_cat::supported() { return set_pet_visible_from_menu(app, visible); }
+    let state = app.state::<AppState>();
+    let settings = {
+        let mut s = state.settings.lock().unwrap();
+        s.main_desktop_visible = visible;
+        save_settings(&s);
+        s.clone()
+    };
+    let should_show = visible && is_desktop_group_visible(&app);
+    if let Some(win) = app.get_webview_window("main") {
+        if should_show {
+            let _ = win.show();
+            #[cfg(windows)]
+            if settings.always_on_top { win_gentle_reassert_topmost(&win); }
+        } else {
+            let _ = win.hide();
+        }
+    }
+    let _ = app.emit_to("main", "kuro-pet-visibility", should_show);
+    let _ = app.emit("kuro-settings", settings);
     current_pet_runtime_status(&app)
 }
 
@@ -3606,11 +3668,19 @@ async fn close_context_menu(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn open_tail_picker_from_menu(app: AppHandle) {
+async fn open_tail_picker_from_menu(app: AppHandle, caller: tauri::WebviewWindow, companion_id: Option<u32>) {
+    let selected = scoped_pet_id(&app, &caller);
+    if caller.label() == "menu" && selected != companion_id { return; }
     let _ = tauri::async_runtime::spawn_blocking(move || {
         close_context_menu_inner(&app);
+        if let Some(id) = selected {
+            if let Some(cat) = companion_window_for(&app, id).filter(|cat| cat.is_visible().unwrap_or(false)) {
+                let _ = cat.emit_to(tauri::EventTarget::window(cat.label()), "kuro-open-tail-picker", ());
+            }
+            return;
+        }
         set_pet_visible(&app, true);
-        let _ = app.emit("kuro-open-tail-picker", ());
+        let _ = app.emit_to("main", "kuro-open-tail-picker", ());
     })
     .await;
 }
@@ -3661,7 +3731,11 @@ async fn start_treat_feed_from_menu(app: AppHandle, caller: tauri::WebviewWindow
 }
 
 #[tauri::command]
-fn set_treat_active(state: State<'_, AppState>, active: bool) {
+fn set_treat_active(app: AppHandle, caller: tauri::WebviewWindow, state: State<'_, AppState>, active: bool) {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        second_cat::set_playing(id, false, active);
+        return;
+    }
     state.treat_active.store(active, Ordering::Release);
     if !active {
         #[cfg(windows)]
@@ -3671,8 +3745,37 @@ fn set_treat_active(state: State<'_, AppState>, active: bool) {
     }
 }
 
+// None denotes the legacy main cat. A scoped action may never fall back to main on a stale menu.
+fn scoped_pet_id(app: &AppHandle, caller: &tauri::WebviewWindow) -> Option<u32> {
+    if caller.label() == "menu" {
+        return get_menu_companion_id(app.clone(), caller.clone());
+    }
+    caller.label().strip_prefix("companion-cat-")?.parse().ok()
+}
+
+fn companion_window_for(app: &AppHandle, id: u32) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window(&format!("companion-cat-{id}"))
+}
+
 #[tauri::command]
-fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) {
+fn set_companion_knitting_from_menu(
+    app: AppHandle, caller: tauri::WebviewWindow, id: u32, snapshot: serde_json::Value,
+) -> Result<(), String> {
+    if caller.label() != "menu" || scoped_pet_id(&app, &caller) != Some(id) {
+        return Err("Companion menu changed.".into());
+    }
+    let target = companion_window_for(&app, id).ok_or("Companion is unavailable.")?;
+    // The target renderer owns this game's current state and commits the change.
+    target.emit_to(tauri::EventTarget::window(target.label()), "kuro-companion-knitting-command", snapshot)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn set_fishing_active(app: AppHandle, caller: tauri::WebviewWindow, state: State<'_, AppState>, active: bool) {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        second_cat::set_playing(id, true, active);
+        return;
+    }
     state.fishing_active.store(active, Ordering::Release);
     if active {
         handover_stage::cancel(&app);
@@ -3687,9 +3790,19 @@ fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) 
 #[tauri::command]
 fn sync_fishing_state(
     app: AppHandle,
+    caller: tauri::WebviewWindow,
     state: State<'_, AppState>,
     snapshot: serde_json::Value,
 ) -> serde_json::Value {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        let active = snapshot.get("active").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let mut canonical = progress::save_companion_progress(id, false, &snapshot).unwrap_or(snapshot);
+        if let Some(obj) = canonical.as_object_mut() {
+            obj.insert("active".into(), active.into());
+        }
+        let _ = app.emit_to("menu", "kuro-companion-fishing-state", serde_json::json!({"id":id,"snapshot":&canonical}));
+        return canonical;
+    }
     let canonical = progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
     *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
     let _ = app.emit("kuro-fishing-state", canonical.clone());
@@ -3697,7 +3810,14 @@ fn sync_fishing_state(
 }
 
 #[tauri::command]
-fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+fn get_fishing_state(app: AppHandle, caller: tauri::WebviewWindow, state: State<'_, AppState>) -> Option<serde_json::Value> {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        let mut snapshot = progress::load_companion_progress(id, false)?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("active".into(), second_cat::is_fishing(id).into());
+        }
+        return Some(snapshot);
+    }
     let mut guard = state.fishing_snapshot.lock().unwrap();
     if guard.is_none() {
         *guard = progress::load_fishing_state();
@@ -3708,9 +3828,15 @@ fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
 #[tauri::command]
 fn sync_knitting_state(
     app: AppHandle,
+    caller: tauri::WebviewWindow,
     state: State<'_, AppState>,
     snapshot: serde_json::Value,
 ) -> serde_json::Value {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        let canonical = progress::save_companion_progress(id, true, &snapshot).unwrap_or(snapshot);
+        let _ = app.emit_to("menu", "kuro-companion-knitting-state", serde_json::json!({"id":id,"snapshot":&canonical}));
+        return canonical;
+    }
     let canonical = progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
     *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
     let _ = app.emit("kuro-knitting-state", canonical.clone());
@@ -3718,7 +3844,10 @@ fn sync_knitting_state(
 }
 
 #[tauri::command]
-fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+fn get_knitting_state(app: AppHandle, caller: tauri::WebviewWindow, state: State<'_, AppState>) -> Option<serde_json::Value> {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        return progress::load_companion_progress(id, true);
+    }
     let mut guard = state.knitting_snapshot.lock().unwrap();
     if guard.is_none() {
         *guard = progress::load_knitting_state();
@@ -3727,8 +3856,21 @@ fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
 }
 
 #[tauri::command]
-async fn fishing_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
+async fn fishing_command_from_menu(
+    app: AppHandle, caller: tauri::WebviewWindow, cmd: serde_json::Value, companion_id: Option<u32>,
+) {
+    let selected = scoped_pet_id(&app, &caller);
+    if caller.label() == "menu" && selected != companion_id { return; }
     let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = selected {
+            if matches!(cmd.get("action").and_then(|v| v.as_str()), Some("start" | "feed-treat" | "summon-test")) {
+                close_context_menu_inner(&app);
+            }
+            if let Some(target) = companion_window_for(&app, id).filter(|cat| cat.is_visible().unwrap_or(false)) {
+                let _ = target.emit_to(tauri::EventTarget::window(target.label()), "kuro-fishing-cmd", cmd);
+            }
+            return;
+        }
         let state = app.state::<AppState>();
         let action = cmd.get("action").and_then(|v| v.as_str());
         if matches!(action, Some("start" | "feed-treat" | "summon-test")) {
@@ -3751,7 +3893,7 @@ async fn fishing_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
             }
             _ => {}
         }
-        let _ = app.emit("kuro-fishing-cmd", cmd);
+        let _ = app.emit_to("main", "kuro-fishing-cmd", cmd);
     })
     .await;
 }
@@ -3785,14 +3927,19 @@ async fn preview_scale(app: AppHandle, scale: f64) {
     let _ = app.emit("kuro-scale-preview", clamped);
 }
 
-#[tauri::command]
-async fn preview_opacity(app: AppHandle, opacity: f64) {
-    let clamped = config::normalize_opacity(opacity);
+fn emit_opacity_preview(app: &AppHandle, opacity: Option<f64>) {
+    let preview = opacity.map(config::normalize_opacity);
     #[cfg(windows)]
     if win_needs_win7_ulw() {
-        win7_layered::set_opacity(clamped);
+        let effective = preview.unwrap_or_else(|| app.state::<AppState>().settings.lock().unwrap().opacity);
+        win7_layered::set_opacity(effective);
     }
-    let _ = app.emit("kuro-opacity-preview", clamped);
+    let _ = app.emit("kuro-opacity-preview", preview);
+}
+
+#[tauri::command]
+async fn preview_opacity(app: AppHandle, opacity: Option<f64>) {
+    emit_opacity_preview(&app, opacity);
 }
 
 #[tauri::command]
@@ -3854,7 +4001,11 @@ fn set_menu_open(state: State<'_, AppState>, open: bool) {
 }
 
 #[tauri::command]
-fn set_tail_picker_bounds(state: State<'_, AppState>, bounds: Option<TailPickerBounds>) {
+fn set_tail_picker_bounds(app: AppHandle, caller: tauri::WebviewWindow, state: State<'_, AppState>, bounds: Option<TailPickerBounds>) {
+    if let Some(id) = scoped_pet_id(&app, &caller) {
+        second_cat::set_picking_tail(id, bounds.is_some());
+        return;
+    }
     *state.tail_picker_bounds.lock().unwrap() = bounds;
 }
 
@@ -10694,6 +10845,7 @@ pub fn run() {
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,
+            desktop_group_visible: AtomicBool::new(true),
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
         })
@@ -11093,6 +11245,8 @@ pub fn run() {
             }
             if should_hide_desktop_pet(&s) {
                 set_pet_visible(&handle, false);
+            } else if second_cat::supported() && !s.main_desktop_visible {
+                set_pet_visible(&handle, true); // companions retain the group visibility gate
             }
             second_cat::start(handle.clone());
 
@@ -11226,6 +11380,7 @@ pub fn run() {
             second_cat::preview_companion_scale,
             second_cat::change_companion,
             set_pet_visible_from_menu,
+            set_main_visibility_from_menu,
             toggle_pause_guard_from_menu,
             get_display_selector_state,
             select_display_from_menu,
@@ -11237,6 +11392,7 @@ pub fn run() {
             sync_fishing_state,
             get_fishing_state,
             sync_knitting_state,
+            set_companion_knitting_from_menu,
             get_knitting_state,
             fishing_command_from_menu,
             record_treat_fed,

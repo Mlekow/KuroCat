@@ -1,6 +1,6 @@
 import './pet.css';
 import type { PadPoint } from './trackpad';
-import { resolveCompanionSettings, type CompanionProfile } from './companionProfile';
+import { companionWardrobeState, resolveCompanionSettings, type CompanionProfile } from './companionProfile';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -441,7 +441,7 @@ function desktopSettings(next: AppSettings): AppSettings {
   return resolveCompanionSettings(sharedSettings, companionProfile);
 }
 
-const stageHost: HandoverStageHost | undefined = isTauriRuntime && !companionWindow
+const stageHost: HandoverStageHost | undefined = isTauriRuntime
   ? {
       begin: async (stageId) => {
         const domW = Math.max(1, Math.round(petStageEl?.clientWidth || window.innerWidth));
@@ -507,23 +507,16 @@ function loadWardrobeAccModule(): Promise<typeof import('./wardrobeAccessories')
 }
 
 function companionWardrobeLoadout(): { accessories: AccessoryLoadout; assetOwnerId: string | null } {
-  const id = settings.catBreed;
-  const imported = wardrobeState.importedSkins.find((skin) => skin.id === id);
-  const key = `${wants3DNow() ? '3d' : '2d'}:${id}`;
-  return {
-    accessories: imported?.accessories ?? wardrobeState.skinAccessories?.[key] ?? createEmptyLoadout(),
-    assetOwnerId: imported?.id ?? wardrobeState.skinAssetOwners?.[key] ?? null,
-  };
+  const state = companionWardrobeState(wardrobeState, companionProfile, settings.catBreed, wants3DNow() ? '3d' : '2d');
+  return { accessories: state.activeAccessories, assetOwnerId: state.activeAssetSkinId ?? null };
 }
 
 function wardrobeAssetOwnerId(): string | null {
   return companionWindow ? companionWardrobeLoadout().assetOwnerId : wardrobeState.activeAssetSkinId ?? null;
 }
 
-// Community equipment is mutable main-cat state in upstream 5.2.2. Do not
-// inherit it from the shared skin catalogue in companion windows.
 function activeCommunitySlotMeta(): AccessoryLoadout['communitySlotMeta'] {
-  return companionWindow ? undefined : wardrobeState.activeAccessories?.communitySlotMeta;
+  return (companionWindow ? companionWardrobeLoadout().accessories : wardrobeState.activeAccessories)?.communitySlotMeta;
 }
 
 function getEffectiveWardrobeLoadout(): AccessoryLoadout {
@@ -545,10 +538,6 @@ function getEffectiveWardrobeLoadout(): AccessoryLoadout {
   }
   if (cachedAssets?.customSticker?.dataUrl) {
     base.customSticker = cachedAssets.customSticker;
-  }
-  if (companionWindow) {
-    delete base.communitySlotMeta;
-    delete base.communitySlotAccessories;
   }
   if (base.communitySlotMeta) {
     const activeCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
@@ -592,17 +581,17 @@ function getPlazaHeadTopSignature(state: WardrobeState): string {
   return `${acc.headTop || ''}|${customKey}|${communityKey}`;
 }
 
-let knittingPersisted: KnittingPersistedState = loadKnittingPersisted();
+let knittingPersisted: KnittingPersistedState = companionWindow ? normalizeKnittingPersisted(null) : loadKnittingPersisted();
 let lastKnittingSaveMs = 0;
 let progressHydrated = false;
 const knittingChannel: BroadcastChannel | null =
-  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
+  !companionWindow && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
 
 function persistKnittingState(force = false): void {
   const now = performance.now();
   if (!force && now - lastKnittingSaveMs < 15_000) return;
   lastKnittingSaveMs = now;
-  saveKnittingPersisted(knittingPersisted);
+  if (!companionWindow) saveKnittingPersisted(knittingPersisted);
   if (isTauriRuntime && progressHydrated) {
     void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
   }
@@ -734,7 +723,7 @@ if (knittingChannel) {
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (ev) => {
-    if (ev.key === KNITTING_STORAGE_KEY && ev.newValue) {
+    if (!companionWindow && ev.key === KNITTING_STORAGE_KEY && ev.newValue) {
       try {
         applyExternalKnittingState(JSON.parse(ev.newValue));
       } catch {
@@ -1252,7 +1241,7 @@ function cleanupTreatModeDesktop(stopEngines: boolean): void {
     treatHudPillEl.classList.add('hidden');
   }
   if (wasActive || stopEngines) {
-    if (!companionWindow) void invoke('set_treat_active', { active: false }).catch(() => {});
+    void invoke('set_treat_active', { active: false }).catch(() => {});
   }
   syncSantaHatBubbleUI();
   syncWin7OverlayFn?.(false);
@@ -1262,13 +1251,13 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
   if (source === '2d' && st.fedCount > lastTreatFedCount2d) {
     lastTreatFedCount2d = st.fedCount;
     if (!st.autoDemo) {
-      void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      if (!companionWindow) void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
       onDesktopTreatFinished(st.flavor);
     }
   } else if (source === '3d' && st.fedCount > lastTreatFedCount3d) {
     lastTreatFedCount3d = st.fedCount;
     if (!st.autoDemo) {
-      void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      if (!companionWindow) void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
       onDesktopTreatFinished(st.flavor);
     }
   }
@@ -1296,7 +1285,7 @@ function startTreatModeDesktop(flavor?: string): void {
     isNonCatBreedId(settings.catBreed) ||
     !hasFishingTreatStock(fishingSnapshot, resolved)
   ) {
-    if (!companionWindow) void invoke('set_treat_active', { active: false }).catch(() => {});
+    void invoke('set_treat_active', { active: false }).catch(() => {});
     return;
   }
   closeContextMenu();
@@ -1314,7 +1303,7 @@ function startTreatModeDesktop(flavor?: string): void {
   lastTreatDomMoveAt = 0;
   canvas.classList.add('treat-mode');
   canvas3d.classList.add('treat-mode');
-  if (!companionWindow) void invoke('set_treat_active', { active: true }).catch(() => {});
+  void invoke('set_treat_active', { active: true }).catch(() => {});
 
   suppressTreatEndSync = true;
   if (active3d && engine3d) {
@@ -1337,7 +1326,7 @@ const fishingHudCanvasEl = document.getElementById('fishing-hud-canvas') as HTML
 const fishingTopBarEl = document.getElementById('fishing-top-bar') as HTMLElement | null;
 const fishingCrownChoiceEl = document.getElementById('fishing-crown-choice') as HTMLElement | null;
 
-let fishingSnapshot: FishingSnapshot = loadFishingSnapshot();
+let fishingSnapshot: FishingSnapshot = companionWindow ? normalizeFishingSnapshot(null) : loadFishingSnapshot();
 let fishingController: DesktopFishingLike | null = null;
 let fishingControllerKind: '3d' | '2d' | null = null;
 let fishingControllerEngine: KuroCatEngine3D | KuroCatEngine | null = null;
@@ -1429,11 +1418,12 @@ function scheduleFishingIdleDispose(): void {
 }
 
 function syncFishingSnapshotToBackend(immediate = false): void {
-  if (companionWindow || (isTauriRuntime && !progressHydrated)) return;
+  if (isTauriRuntime && !progressHydrated) return;
   const payload = cloneFishingSnapshot(fishingSnapshot);
   if (isTauriRuntime) {
     void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
   }
+  if (companionWindow) return;
   if (immediate) {
     if (fishingPersistTimer !== null) {
       window.clearTimeout(fishingPersistTimer);
@@ -1613,7 +1603,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   ) {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
-    void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+    if (!companionWindow) void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
   }
 
   const use3d = wants3DNow();
@@ -3549,7 +3539,7 @@ function syncMenuUI(): void {
     engine?.setRenderScale(settings.scale);
   }
   catAudio.setMasterVolume(normalizeVolume(settings.soundVolume));
-  catAudio.setMuted(companionWindow || Boolean(settings.soundMuted));
+  catAudio.setMuted(Boolean(settings.soundMuted));
   catAudio.setEnabled(settings.soundEnabled);
   catAudio.setIdlePurrEnabled(nextCatId === 'naiwa' ? false : Boolean(settings.idlePurrEnabled));
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
@@ -3653,7 +3643,7 @@ async function openTailPicker(): Promise<void> {
   }
   tailPickerLoading = true;
   try {
-    settings = await invoke<AppSettings>('get_settings');
+    settings = desktopSettings(await invoke<AppSettings>('get_settings'));
     tailPickerSelection = new Set(settings.tailKeyIds ?? DEFAULT_TAIL_KEY_IDS);
     tailPickerStatusOverride = null;
     tailPickerOpen = true;
@@ -3736,9 +3726,9 @@ async function confirmTailPicker(): Promise<void> {
   btnTailDoneEl.disabled = true;
   btnTailCancelEl.disabled = true;
   try {
-    settings = await invoke<AppSettings>('save_tail_picker_selection', {
+    settings = desktopSettings(await invoke<AppSettings>('save_tail_picker_selection', {
       keyIds: [...tailPickerSelection],
-    });
+    }));
   } catch (error) {
     console.error('保存自定义尾巴按键失败', error);
     tailPickerStatusOverride = '保存失败，请重试';
@@ -4252,8 +4242,8 @@ async function bootstrap(): Promise<void> {
         supported: false,
         elevated: false,
       })),
-      companionWindow ? Promise.resolve(null) : invoke<unknown>('get_fishing_state').catch(() => null),
-      companionWindow ? Promise.resolve(null) : invoke<unknown>('get_knitting_state').catch(() => null),
+      invoke<unknown>('get_fishing_state').catch(() => null),
+      invoke<unknown>('get_knitting_state').catch(() => null),
     ]);
     wardrobeState = loadedWardrobe ?? wardrobeState;
     settings = desktopSettings(loadedSettings);
@@ -4279,7 +4269,7 @@ async function bootstrap(): Promise<void> {
     if (loadedFishing && typeof loadedFishing === 'object') {
       let hasLocalFishing = false;
       try {
-        hasLocalFishing = Boolean(window.localStorage.getItem(FISHING_STORAGE_KEY));
+        hasLocalFishing = !companionWindow && Boolean(window.localStorage.getItem(FISHING_STORAGE_KEY));
       } catch {
         hasLocalFishing = false;
       }
@@ -4290,7 +4280,7 @@ async function bootstrap(): Promise<void> {
     if (loadedKnitting && typeof loadedKnitting === 'object') {
       let hasLocalKnitting = false;
       try {
-        hasLocalKnitting = Boolean(window.localStorage.getItem(KNITTING_STORAGE_KEY));
+        hasLocalKnitting = !companionWindow && Boolean(window.localStorage.getItem(KNITTING_STORAGE_KEY));
       } catch {
         hasLocalKnitting = false;
       }
@@ -4298,8 +4288,8 @@ async function bootstrap(): Promise<void> {
         ? mergeKnittingPersisted(normalizeKnittingPersisted(loadedKnitting), knittingPersisted)
         : normalizeKnittingPersisted(loadedKnitting);
     }
+    progressHydrated = true;
     if (!companionWindow) {
-      progressHydrated = true;
       saveFishingSnapshot(fishingSnapshot);
       saveKnittingPersisted(knittingPersisted);
       if (isTauriRuntime) {
@@ -4607,7 +4597,7 @@ async function bootstrap(): Promise<void> {
       const nextVol = currentlyMuted ? (curVol <= 0.001 ? 1.0 : curVol) : 1.0;
       updateVolumeSliderVisual(nextVol, false);
       catAudio.setMasterVolume(nextVol);
-      catAudio.setMuted(companionWindow);
+      catAudio.setMuted(false);
       void applySettingsPatch({ soundVolume: nextVol, soundMuted: false });
     });
   }
@@ -4721,7 +4711,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  if (!companionWindow) await listen('kuro-open-tail-picker', () => {
+  await listen('kuro-open-tail-picker', () => {
     setHoverFadeState(false, true);
     void openTailPicker();
   });
@@ -4735,8 +4725,12 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  if (!companionWindow) await listen<FishingMenuCommand>('kuro-fishing-cmd', (ev) => {
+  await listen<FishingMenuCommand>('kuro-fishing-cmd', (ev) => {
     handleFishingMenuCommand(ev.payload);
+  });
+  if (companionWindow) await listen<KnittingPersistedState>('kuro-companion-knitting-command', (ev) => {
+    applyExternalKnittingState(ev.payload);
+    persistKnittingState(true);
   });
   if (!companionWindow) syncFishingSnapshotToBackend(true);
 
@@ -4762,7 +4756,15 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  if (!companionWindow) await listen<number>('kuro-opacity-preview', (ev) => {
+  await listen<number | null>('kuro-opacity-preview', (ev) => {
+    if (ev.payload === null) {
+      previewOpacityOverride = null;
+      if (opacityPreviewDragTimer !== null) window.clearTimeout(opacityPreviewDragTimer);
+      opacityPreviewDragTimer = null;
+      setOpacityDraggingClass(false);
+      applyPetOpacity(settings.opacity);
+      return;
+    }
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
       previewOpacityOverride = ev.payload;
       setHoverFadeState(false, true);
@@ -4781,7 +4783,7 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<{ volume?: number; muted?: boolean }>('kuro-volume-preview', (ev) => {
-    if (companionWindow || !ev.payload) return;
+    if (!ev.payload) return;
     if (typeof ev.payload.volume === 'number' && Number.isFinite(ev.payload.volume)) {
       catAudio.setMasterVolume(normalizeVolume(ev.payload.volume));
     }
@@ -4971,6 +4973,8 @@ async function bootstrap(): Promise<void> {
   // while `listen('kuro-input')` remains active for Windows, Linux, and fallback paths.
   const handleKuroInput = (p: InputEvent): void => {
     if (!p) return;
+    // Physical-key and mouse audio has a single player; each cat still animates.
+    // Direct pet interactions and idle purr use the selected cat's own player.
     switch (p.kind) {
       case 'keyDown': {
         const isFocusedFishingControl =
@@ -4997,7 +5001,7 @@ async function bootstrap(): Promise<void> {
           }
           break;
         }
-        if (!p.repeat && settings.typingSoundEnabled) {
+        if (!p.repeat && !companionWindow && settings.typingSoundEnabled) {
           catAudio.playKeyDown(p.vk, computeKeySoundPan(p.vk));
         }
         if (active3d && engine3d) engine3d.onKeyDown(p.vk, p.repeat);
@@ -5008,7 +5012,7 @@ async function bootstrap(): Promise<void> {
         if (fishingSnapshot.active) {
           break;
         }
-        if (!tailPickerOpen && settings.typingSoundEnabled) {
+        if (!tailPickerOpen && !companionWindow && settings.typingSoundEnabled) {
           catAudio.playKeyUp(p.vk, computeKeySoundPan(p.vk));
         }
         if (active3d || tailPickerOpen) engine3d?.onKeyUp(p.vk);
@@ -5075,7 +5079,7 @@ async function bootstrap(): Promise<void> {
           suppressGlobalLeftMouseUp = true;
           break;
         }
-        if (settings.typingSoundEnabled) {
+        if (!companionWindow && settings.typingSoundEnabled) {
           catAudio.playMouseDown(p.button);
         }
         if (active3d && engine3d) engine3d.onMouseDown(p.button, p.point);
@@ -5104,7 +5108,7 @@ async function bootstrap(): Promise<void> {
         if (fishingSnapshot.active) {
           break;
         }
-        if (settings.typingSoundEnabled) {
+        if (!companionWindow && settings.typingSoundEnabled) {
           catAudio.playMouseUp(p.button);
         }
         if (active3d && engine3d) engine3d.onMouseUp(p.button);
@@ -5129,7 +5133,7 @@ async function bootstrap(): Promise<void> {
     handleKuroInput(ev.payload);
   });
 
-  if (!companionWindow) await listen<{ stageId: number }>('kuro-handover-stage-cancelled', (ev) => {
+  await listen<{ stageId: number }>('kuro-handover-stage-cancelled', (ev) => {
     document.documentElement.style.removeProperty('--pet-stage-w');
     engine3d?.onDesktopStageCancelled(ev.payload.stageId);
   });
@@ -5212,7 +5216,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  if (!companionWindow) await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
+  await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
     agentCompanion.handleEvent(ev.payload);
   });
 

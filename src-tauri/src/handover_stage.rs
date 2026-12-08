@@ -41,7 +41,19 @@ struct Active {
 }
 
 #[derive(Default)]
-pub(crate) struct HandoverStage(Mutex<Session>);
+pub(crate) struct HandoverStage(
+    Mutex<Session>,
+    Mutex<std::collections::BTreeMap<String, Session>>,
+);
+impl HandoverStage {
+    fn with_session<T>(&self, label: &str, f: impl FnOnce(&mut Session) -> T) -> T {
+        if label == "main" {
+            f(&mut self.0.lock().unwrap())
+        } else {
+            f(self.1.lock().unwrap().entry(label.to_owned()).or_default())
+        }
+    }
+}
 
 #[derive(Default)]
 struct Session {
@@ -197,48 +209,42 @@ fn macos_right_extension_log(
 
 #[tauri::command]
 pub(crate) async fn begin_handover_stage(
-    app: AppHandle,
-    stage_id: u64,
+    app: AppHandle, caller: WebviewWindow, stage_id: u64,
 ) -> Result<StageBounds, String> {
+    let label = caller.label().to_owned();
     tauri::async_runtime::spawn_blocking(move || {
         on_window_thread(&app, move |app| {
+            let win = app.get_webview_window(&label).ok_or("Pet window is closed")?;
             let holder = app.state::<HandoverStage>();
-            let old = {
-                let mut session = holder.0.lock().unwrap();
-                if session.latest == stage_id {
-                    if let Some(active) = session.active.filter(|a| a.id == stage_id) {
-                        return Ok(active.bounds);
-                    }
+            let (scale, canon_w, canon_h) = if label == "main" {
+                crate::bubble_headroom::collapse_on_main_thread(app);
+                let state = app.state::<AppState>();
+                if state.dragging.load(Ordering::Acquire) { return Err("Pet is being dragged".into()); }
+                if state.fishing_active.load(Ordering::Acquire) {
+                    return Err("Handover is disabled while fishing".into());
                 }
-                if stage_id <= session.latest {
-                    return Err("Stage request has ended".into());
-                }
-                session.latest = stage_id;
-                session.active
-            };
-            let win = app
-                .get_webview_window("main")
-                .ok_or("Pet window is closed")?;
-            if let Some(active) = old {
-                restore(&win, active)?;
-                holder.0.lock().unwrap().active = None;
-            }
-            crate::bubble_headroom::collapse_on_main_thread(app);
-            let state = app.state::<AppState>();
-            if state.dragging.load(Ordering::Acquire) {
-                return Err("Pet is being dragged".into());
-            }
-            if state.fishing_active.load(Ordering::Acquire) {
-                return Err("Handover is disabled while fishing".into());
-            }
-            let (scale, canon_w, canon_h) = {
                 let s = state.settings.lock().unwrap();
-                if !s.lao_wu_handover {
-                    return Err("Handover animation is disabled".into());
-                }
+                if !s.lao_wu_handover { return Err("Handover animation is disabled".into()); }
                 let (cw, ch) = crate::window_dimensions(&s.keyboard_layout, s.scale);
                 (s.scale.clamp(0.2, 1.5), cw, ch)
+            } else {
+                crate::second_cat::handover_geometry(app, &win).ok_or("Companion handover unavailable")?
             };
+            let (old, reuse) = holder.with_session(&label, |session| {
+                if stage_id == session.latest {
+                    if let Some(active) = session.active.filter(|a| a.id == stage_id) {
+                        return Ok((None, Some(active.bounds)));
+                    }
+                }
+                if stage_id <= session.latest { return Err("Stage request has ended".to_string()); }
+                session.latest = stage_id;
+                Ok((session.active, None))
+            })?;
+            if let Some(bounds) = reuse { return Ok(bounds); }
+            if let Some(active) = old {
+                restore(&win, active)?;
+                holder.with_session(&label, |session| session.active = None);
+            }
             let dpi = win.scale_factor().map_err(|e| e.to_string())?;
             #[cfg(target_os = "macos")]
             let (base_w_phys, base_h_phys, live_w_phys, live_h_phys, extension) = {
@@ -314,10 +320,10 @@ pub(crate) async fn begin_handover_stage(
             if target_w_phys != live_w_phys || base_h_phys != live_h_phys {
                 apply_stage_size(&win, target_w_phys, base_h_phys, dpi)?;
             }
-            holder.0.lock().unwrap().active = Some(Active {
+            holder.with_session(&label, |session| session.active = Some(Active {
                 id: stage_id,
                 bounds,
-            });
+            }));
             Ok(bounds)
         })
     })
@@ -325,37 +331,49 @@ pub(crate) async fn begin_handover_stage(
     .map_err(|e| e.to_string())?
 }
 
-fn finish(app: &AppHandle, id: u64, notify: bool) -> Result<(), String> {
+fn finish_for(app: &AppHandle, label: String, id: u64, notify: bool) -> Result<(), String> {
     on_window_thread(app, move |app| {
         let holder = app.state::<HandoverStage>();
-        let active = {
-            let mut session = holder.0.lock().unwrap();
-            // A cancelled begin may still be queued behind this command.
+        let active = holder.with_session(&label, |session| {
             session.latest = session.latest.max(id);
             session.active.filter(|a| a.id == id)
-        };
+        });
         if let Some(active) = active {
-            if let Some(win) = app.get_webview_window("main") {
-                restore(&win, active)?;
-            }
-            holder.0.lock().unwrap().active = None;
+            if let Some(win) = app.get_webview_window(&label) { restore(&win, active)?; }
+            holder.with_session(&label, |session| session.active = None);
             if notify {
-                let _ = app.emit_to(
-                    "main",
-                    "kuro-handover-stage-cancelled",
-                    serde_json::json!({"stageId":id}),
-                );
+                let _ = app.emit_to(label.as_str(), "kuro-handover-stage-cancelled",
+                    serde_json::json!({"stageId":id}));
             }
         }
         Ok(())
     })
 }
 
+fn finish(app: &AppHandle, id: u64, notify: bool) -> Result<(), String> {
+    finish_for(app, "main".into(), id, notify)
+}
+
 #[tauri::command]
-pub(crate) async fn end_handover_stage(app: AppHandle, stage_id: u64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || finish(&app, stage_id, false))
+pub(crate) async fn end_handover_stage(app: AppHandle, caller: WebviewWindow, stage_id: u64) -> Result<(), String> {
+    let label = caller.label().to_owned();
+    if label != "main" && !label.starts_with("companion-cat-") { return Ok(()); }
+    tauri::async_runtime::spawn_blocking(move || finish_for(&app, label, stage_id, false))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+pub(crate) fn cancel_companion(app: &AppHandle, label: &str) {
+    let active = app.state::<HandoverStage>().1.lock().unwrap().get(label).and_then(|s| s.active);
+    if let Some(active) = active {
+        let _ = finish_for(app, label.to_owned(), active.id, true);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn forget_companion(app: &AppHandle, label: &str) {
+    app.state::<HandoverStage>().1.lock().unwrap().remove(label);
 }
 
 pub(crate) fn cancel(app: &AppHandle) {

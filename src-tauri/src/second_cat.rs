@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use crate::config::CatNameTagEntry;
 use tauri::AppHandle;
 use tauri::Manager;
+#[cfg(windows)]
+use tauri::Emitter;
 
 #[cfg(any(windows, test))]
 const MAX_COMPANIONS: usize = 3;
@@ -23,10 +25,27 @@ pub(crate) struct Profile {
     render_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peek_edge: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wardrobe_loadouts: BTreeMap<String, WardrobeLoadout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     collar_color: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cat_name_tags: BTreeMap<String, CatNameTagEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WardrobeLoadout {
+    accessories: serde_json::Value,
+    asset_owner_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WardrobeEdit {
+    skin: String,
+    mode: String,
+    loadout: WardrobeLoadout,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +141,7 @@ impl Profiles {
             keyboard_layout: None,
             render_mode: None,
             peek_edge: None,
+            wardrobe_loadouts: BTreeMap::new(),
             collar_color: None,
             cat_name_tags: BTreeMap::new(),
         });
@@ -259,7 +279,7 @@ mod windows {
     use crate::companion_transaction::{ScalePreview, SettingsRefresh};
     use std::{
         fs, io,
-        sync::{atomic::Ordering, LazyLock, Mutex},
+        sync::{atomic::{AtomicBool, Ordering}, LazyLock, Mutex},
         time::Duration,
     };
     use tauri::{
@@ -296,6 +316,7 @@ mod windows {
     static RECONCILING: Mutex<()> = Mutex::new(());
     // Updated by settings broadcasts, drained only by the non-GUI companion worker.
     static SETTINGS_PENDING: SettingsRefresh = SettingsRefresh::new();
+    static DISPLAY_PENDING: AtomicBool = AtomicBool::new(false);
     static MENU_PREVIEW: Mutex<ScalePreview> = Mutex::new(ScalePreview::new());
 
     fn path() -> std::path::PathBuf {
@@ -430,6 +451,11 @@ mod windows {
     }
 
     fn visible(cat: &WebviewWindow, value: bool) -> tauri::Result<()> {
+        if !value {
+            if let Some(id) = id_from_window(cat) {
+                super::PLAYING.lock().unwrap().remove(&id);
+            }
+        }
         if value {
             cat.show()?;
         } else {
@@ -448,6 +474,44 @@ mod windows {
 
     pub(super) fn request_settings_refresh() {
         SETTINGS_PENDING.request();
+    }
+
+    pub(super) fn request_display_move() {
+        DISPLAY_PENDING.store(true, Ordering::Release);
+    }
+
+    fn reconcile_pending_display(app: &AppHandle) {
+        if !DISPLAY_PENDING.load(Ordering::Acquire) || super::COMPANION_DRAG_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(_serial) = RECONCILING.try_lock() else { return; };
+        if !DISPLAY_PENDING.swap(false, Ordering::AcqRel) { return; }
+        if app.state::<AppState>().settings.lock().unwrap().windows_display_id.is_none() {
+            return; // free placement released before processing this selection
+        }
+        // The main window is already on the chosen monitor. Reuse the normal
+        // DPI-aware placement so the cats remain individually draggable afterwards.
+        for mut p in profiles() {
+            p.peek_edge = None;
+            let next = match app.get_webview_window(&label(p.id)) {
+                Some(cat) => {
+                    if place(app, &cat, None, &p, false).is_err() { continue; }
+                    cat.outer_position().ok().map(|pos| (pos.x, pos.y))
+                }
+                None => None, // next show uses the selected monitor as the anchor
+            };
+            let mut store = STORE.lock().unwrap();
+            if let Some(saved) = store.profiles.cats.iter_mut().find(|saved| saved.id == p.id) {
+                saved.position = next;
+                saved.peek_edge = None;
+                p = saved.clone();
+                store.dirty = true;
+            }
+            drop(store);
+            if let Some(cat) = app.get_webview_window(&label(p.id)) {
+                let _ = emit_profile(&cat, &p);
+            }
+        }
     }
 
     fn reconcile_pending_settings(app: &AppHandle) {
@@ -491,6 +555,7 @@ mod windows {
             (s.keyboard_layout.clone(), s.render_mode.clone(), s.click_through_locked, s.hover_fade_mode.clone())
         };
         let menu_open = app.state::<AppState>().menu_open.load(Ordering::Relaxed);
+        let playing = super::PLAYING.lock().unwrap().clone();
         let ctrl_pressed = hover_fade_mode != "off" && crate::input_hook::is_ctrl_pressed();
         let mut last = LAST.lock().unwrap();
         let mut pressed_target = None;
@@ -531,8 +596,10 @@ mod windows {
                 locked, alt, ctrl_pressed, menu_open || (pressed && was_interactive)
                     || super::COMPANION_DRAG_ACTIVE.load(Ordering::Acquire),
             );
-            let ignore = effective_locked || hover_fade || !(hit || (pressed && was_interactive));
-            if hit && !effective_locked && !hover_fade {
+            let play_hit = playing.get(&p.id).is_some_and(|flags| *flags != 0)
+                && (0.0..=1.0).contains(&raw.0) && (0.0..=1.0).contains(&raw.1);
+            let ignore = effective_locked || hover_fade || !(hit || play_hit || (pressed && was_interactive));
+            if hit && !play_hit && !effective_locked && !hover_fade {
                 use windows_sys::Win32::{
                     Foundation::POINT,
                     UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
@@ -656,10 +723,11 @@ mod windows {
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
             return Ok(());
         }
-        let should_show = !staged && p.visible && crate::is_pet_visible(app);
+        let should_show = !staged && p.visible && crate::is_desktop_group_visible(app);
         let (width, height) = companion_dimensions(&layout(app, p), p.size_percent);
         if let Some(cat) = app.get_webview_window(&name) {
             if resize {
+                crate::handover_stage::cancel_companion(app, &name);
                 if let (Ok(pos), Ok(old), Ok(dpi)) =
                     (cat.outer_position(), cat.outer_size(), cat.scale_factor())
                 {
@@ -717,6 +785,19 @@ mod windows {
         Ok(())
     }
 
+    fn fill_individual_defaults(app: &AppHandle, p: &mut Profile) -> bool {
+        let (layout, mode, collar) = {
+            let state = app.state::<AppState>();
+            let s = state.settings.lock().unwrap();
+            (s.keyboard_layout.clone(), s.render_mode.clone(), s.collar_color.clone())
+        };
+        let mut changed = false;
+        if p.keyboard_layout.is_none() { p.keyboard_layout = Some(layout); changed = true; }
+        if p.render_mode.is_none() { p.render_mode = Some(mode); changed = true; }
+        if p.collar_color.is_none() { p.collar_color = Some(collar); changed = true; }
+        changed
+    }
+
     pub(super) fn start(app: AppHandle) {
         if !supported() {
             return;
@@ -724,7 +805,14 @@ mod windows {
         std::thread::spawn(move || {
             {
                 let _serial = RECONCILING.lock().unwrap();
-                for p in profiles() {
+                for mut p in profiles() {
+                    if fill_individual_defaults(&app, &mut p) {
+                        let mut store = STORE.lock().unwrap();
+                        if let Some(saved) = store.profiles.cats.iter_mut().find(|saved| saved.id == p.id) {
+                            *saved = p.clone();
+                            store.dirty = true;
+                        }
+                    }
                     if let Err(err) = sync_profile(&app, &p, false, false) {
                         eprintln!("[kurocat] companion {} could not be restored: {err}", p.id);
                     }
@@ -732,6 +820,7 @@ mod windows {
             }
             let mut next_flush = std::time::Instant::now() + Duration::from_millis(500);
             while !APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+                reconcile_pending_display(&app);
                 reconcile_pending_settings(&app);
                 if std::time::Instant::now() >= next_flush {
                     let delay = if let Err(err) = flush() {
@@ -792,6 +881,7 @@ mod windows {
         render_mode: Option<String>,
         collar_color: Option<String>,
         name_tag: Option<NameTagEdit>,
+        wardrobe_edit: Option<WardrobeEdit>,
     ) -> Result<Vec<Profile>, String> {
         let _serial = RECONCILING.try_lock().map_err(|_| "Companion windows are busy. Try again.")?;
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
@@ -808,6 +898,7 @@ mod windows {
                     || {
                         let mut next = next.borrow_mut();
                         let p = next.cats.last_mut().unwrap();
+                        fill_individual_defaults(app, p);
                         sync_profile(app, p, false, true).map_err(|e| e.to_string())?;
                         let cat = app.get_webview_window(&label(id)).ok_or("Companion window did not open.")?;
                         p.position = cat.outer_position().ok().map(|pos| (pos.x, pos.y));
@@ -816,7 +907,7 @@ mod windows {
                     || publish(&next.borrow(), None),
                     || {
                         let cat = app.get_webview_window(&label(id)).ok_or("Companion window did not open.")?;
-                        visible(&cat, crate::is_pet_visible(app)).map_err(|e| e.to_string())?;
+                        visible(&cat, crate::is_desktop_group_visible(app)).map_err(|e| e.to_string())?;
                         if let Some(p) = profiles().into_iter().find(|p| p.id == id) {
                             emit_profile(&cat, &p).map_err(|e| e.to_string())?;
                         }
@@ -853,7 +944,11 @@ mod windows {
                     crate::companion_transaction::reconcile(
                         || cat.as_ref().map_or(Ok(()), |cat| visible(cat, false).map_err(|e| e.to_string())),
                         || publish(&next, None),
-                        || cat.as_ref().map_or(Ok(()), |cat| cat.destroy().map_err(|e| e.to_string())),
+                        || cat.as_ref().map_or(Ok(()), |cat| {
+                            cat.destroy().map_err(|e| e.to_string())?;
+                            crate::handover_stage::forget_companion(app, cat.label());
+                            Ok(())
+                        }),
                         || publish(&previous, None),
                         || sync_profile(app, old, false, false).map_err(|e| e.to_string()),
                     )?;
@@ -875,9 +970,31 @@ mod windows {
                     if let Some(value) = visible_value { p.visible = value; }
                     if let Some(value) = size_percent { p.size_percent = normalize_size_percent(value); }
                     if let Some(value) = keyboard_layout { p.keyboard_layout = Some(crate::config::normalize_keyboard_layout(&value)); }
-                    if let Some(value) = render_mode { p.render_mode = Some(crate::config::normalize_render_mode(&value)); }
+                    if let Some(value) = render_mode {
+                        let mode = crate::config::normalize_render_mode(&value);
+                        if mode == "2d" && p.skin == "naiwa" { p.skin = "black".into(); }
+                        p.render_mode = Some(mode);
+                    }
                     if let Some(value) = collar_color { p.collar_color = Some(crate::config::normalize_collar_color(&value)); }
                     if let Some(edit) = name_tag { p.apply_name_tag(edit)?; }
+                    if let Some(mut edit) = wardrobe_edit {
+                        let state = app.state::<AppState>();
+                        let global_mode = state.settings.lock().unwrap().render_mode.clone();
+                        let mode = match p.skin.as_str() {
+                            "naiwa" => "3d",
+                            "dafeiyu" => "2d",
+                            _ => p.render_mode.as_deref().unwrap_or(&global_mode),
+                        };
+                        if p.skin != edit.skin || mode != edit.mode {
+                            return Err("The target cat's skin or render mode changed.".into());
+                        }
+                        let key = format!("{mode}:{}", p.skin);
+                        if p.wardrobe_loadouts.len() >= 128 && !p.wardrobe_loadouts.contains_key(&key) {
+                            return Err("Too many saved outfits for this companion.".into());
+                        }
+                        edit.loadout.accessories = crate::wardrobe::strip_heavy_accessory_fields(&edit.loadout.accessories);
+                        p.wardrobe_loadouts.insert(key, edit.loadout);
+                    }
                     if let Err(err) = publish(&next, None) {
                         let _ = sync_profile(app, old, false, false);
                         return Err(err);
@@ -938,6 +1055,11 @@ pub(crate) fn set_visible(_app: &AppHandle, _visible: bool) {
 }
 
 #[cfg(windows)]
+pub(crate) fn request_display_move() {
+    if supported() { windows::request_display_move(); }
+}
+
+#[cfg(windows)]
 pub(crate) fn request_settings_refresh(_app: &AppHandle) {
     if supported() { windows::request_settings_refresh(); }
 }
@@ -957,6 +1079,46 @@ pub(crate) fn visible_windows(app: &AppHandle) -> Vec<tauri::WebviewWindow> {
 }
 
 #[cfg(windows)]
+pub(crate) fn dispatch_input(app: &AppHandle, event: &crate::input_hook::InputEvent) {
+    if !supported() { return; }
+    // Hidden cats reset their held keys through their targeted visibility event.
+    for cat in windows::visible_windows(app) {
+        let _ = cat.emit_to(tauri::EventTarget::window(cat.label()), "kuro-input", event);
+    }
+}
+
+#[cfg(windows)]
+static PLAYING: std::sync::Mutex<BTreeMap<u32, u8>> = std::sync::Mutex::new(BTreeMap::new());
+
+pub(crate) fn set_playing(_id: u32, _fishing: bool, _active: bool) {
+    #[cfg(windows)]
+    {
+        let mut state = PLAYING.lock().unwrap();
+        let bit = if _fishing { 1 } else { 2 };
+        let flags = state.entry(_id).or_default();
+        if _active { *flags |= bit; } else { *flags &= !bit; }
+        if *flags == 0 { state.remove(&_id); }
+    }
+}
+
+pub(crate) fn set_picking_tail(_id: u32, _active: bool) {
+    #[cfg(windows)]
+    {
+        let mut state = PLAYING.lock().unwrap();
+        let flags = state.entry(_id).or_default();
+        if _active { *flags |= 4; } else { *flags &= !4; }
+        if *flags == 0 { state.remove(&_id); }
+    }
+}
+
+pub(crate) fn is_fishing(_id: u32) -> bool {
+    #[cfg(windows)]
+    { return PLAYING.lock().unwrap().get(&_id).is_some_and(|flags| flags & 1 != 0); }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
 pub(crate) fn is_dragging() -> bool {
     COMPANION_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -966,6 +1128,27 @@ pub(crate) fn refresh_skins(app: &AppHandle) {
     if supported() {
         windows::refresh_skins(app);
     }
+}
+
+pub(crate) fn handover_geometry(_app: &AppHandle, _cat: &tauri::WebviewWindow) -> Option<(f64, f64, f64)> {
+    #[cfg(windows)]
+    {
+        let id = windows::id_from_window(_cat)?;
+        if !supported() || is_dragging() || !_cat.is_visible().ok()? ||
+            PLAYING.lock().ok()?.get(&id).is_some_and(|flags| *flags != 0) {
+            return None;
+        }
+        let p = windows::profiles().into_iter().find(|p| p.id == id)?;
+        if p.peek_edge.is_some() { return None; }
+        let state = _app.state::<crate::AppState>();
+        let settings = state.settings.lock().ok()?;
+        if !settings.lao_wu_handover { return None; }
+        let layout = p.keyboard_layout.as_deref().unwrap_or(&settings.keyboard_layout);
+        let (w,h) = companion_dimensions(layout, p.size_percent);
+        Some((f64::from(p.size_percent) / 100.0, w, h))
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 #[derive(Serialize)]
@@ -1155,12 +1338,13 @@ pub(crate) async fn change_companion(
     render_mode: Option<String>,
     collar_color: Option<String>,
     name_tag: Option<NameTagEdit>,
+    wardrobe_edit: Option<WardrobeEdit>,
 ) -> Result<Vec<Profile>, String> {
     #[cfg(windows)]
     if caller.label() == "menu" && supported() {
-        return windows::change(&app, &action, id, skin, visible, size_percent, keyboard_layout, render_mode, collar_color, name_tag);
+        return windows::change(&app, &action, id, skin, visible, size_percent, keyboard_layout, render_mode, collar_color, name_tag, wardrobe_edit);
     }
-    let _ = (app, caller, action, id, skin, visible, size_percent, keyboard_layout, render_mode, collar_color, name_tag);
+    let _ = (app, caller, action, id, skin, visible, size_percent, keyboard_layout, render_mode, collar_color, name_tag, wardrobe_edit);
     Err("Companion management requires the Windows 10/11 settings menu.".into())
 }
 

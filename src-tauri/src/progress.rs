@@ -1337,6 +1337,28 @@ pub fn save_knitting_state(incoming: &Value) -> Result<Value, String> {
     save_knitting_state_at(&knitting_path(), incoming, true)
 }
 
+// Companion files never participate in the main cat's legacy WebView2 recovery.
+pub fn load_companion_progress(id: u32, knitting: bool) -> Option<Value> {
+    let path = companion_progress_path(id, knitting);
+    let lock = if knitting { knitting_lock() } else { fishing_lock() };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if knitting { load_knitting_state_at(&path, false) } else { load_fishing_state_at(&path, false) }
+}
+
+pub fn save_companion_progress(id: u32, knitting: bool, incoming: &Value) -> Result<Value, String> {
+    let path = companion_progress_path(id, knitting);
+    let lock = if knitting { knitting_lock() } else { fishing_lock() };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if knitting { save_knitting_state_at(&path, incoming, false) } else { save_fishing_state_at(&path, incoming, false) }
+}
+
+fn companion_progress_path(id: u32, knitting: bool) -> PathBuf {
+    crate::config::app_data_dir()
+        .join("companion-progress")
+        .join(id.to_string())
+        .join(if knitting { "knitting.json" } else { "fishing.json" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

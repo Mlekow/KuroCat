@@ -19,6 +19,10 @@ async function mock(page, label, scope, profiles=fixture.initial, options={}) {
       renderMode:options.mode ?? '2d',keyboardLayout:options.layout ?? '65',keyboardOrientation:'cat',
       tailKeyIds:[],showKeyBubbles:true,soundEnabled:false,privacyPasswordGuard:true};
     const state={scope,profiles,settings,privacy:!!options.privacy,fail:null,nextId:10};
+    if (options.outfit) state.profiles[0].wardrobeLoadouts = {'2d:custom': {
+      assetOwnerId:'custom', accessories: {headTop:null,face:null,neck:null,
+        communitySlotMeta:{headTop:{id:'companion-owned', name:'Own gear',shortCode:'KCA-own'}}},
+    }};
     const green = document.createElement('canvas');
     green.width = green.height = 24;
     const ctx = green.getContext('2d');
@@ -77,6 +81,10 @@ async function mock(page, label, scope, profiles=fixture.initial, options={}) {
             return structuredClone(state.profiles);
           }
           case 'update_settings': state.settings={...state.settings,...args.patch};return state.settings;
+          case 'get_fishing_state': return state.scope === 8
+            ? {fishingCasts:8,caughtCount:1,active:false,treatBag:{chicken:1}}
+            : {fishingCasts:3,caughtCount:0,active:false};
+          case 'get_knitting_state': return {totalSeconds:state.scope === 8 ? 300 : 10};
           case 'get_pet_runtime_status': return {visible:true,pausedGuard:false,companionsSupported:true};
           case 'get_display_selector_state': return {supported:false,displays:[]};
           case 'get_admin_status': return {supported:false,elevated:false};
@@ -107,7 +115,7 @@ async function menuChecks(browser){
   assert(await quick.locator('#companion-quick-remove').evaluate(e=>e.matches('.menu-item.danger')));
   assert(await quick.locator('#companion-quick-error').isHidden());
   assert(await quick.locator('#companion-unavailable').isHidden());
-  assert(await p.locator('#inline-wardrobe-strip').evaluate(x=>x.inert));
+  assert(!(await p.locator('#inline-wardrobe-strip').evaluate(x=>x.inert)));
   eq(await p.locator('#scale-slider').getAttribute('min'),'20');
   eq(await p.locator('#scale-slider').getAttribute('step'),'1');
   await p.locator('#scale-slider').evaluate(el=>{el.value='83';el.dispatchEvent(new Event('input'));});
@@ -170,6 +178,26 @@ async function menuChecks(browser){
   await p.locator('#scale-slider').dispatchEvent('pointercancel');
   await until(p,()=>testState.preview===null);
   eq(await p.locator('#scale-slider').inputValue(),'83');
+  // The same settings menu owns global opacity and non-destructive cancel.
+  await p.locator('#opacity-slider').evaluate(e=>{e.value='57';e.dispatchEvent(new Event('input'));});
+  await until(p,()=>testCalls.some(x=>x.cmd==='preview_opacity'&&x.args.opacity===.57));
+  await p.locator('#opacity-slider').dispatchEvent('pointercancel');
+  await until(p,()=>testCalls.some(x=>x.cmd==='preview_opacity'&&x.args.opacity===null));
+  assert(!(await p.evaluate(()=>testCalls.some(x=>x.cmd==='update_settings'&&x.args.patch.opacity===.57))));
+  await p.locator('#opacity-slider').evaluate(e=>{e.value='63';e.dispatchEvent(new Event('input'));});
+  await p.locator('#opacity-slider').dispatchEvent('change');
+  await until(p,()=>testState.settings.opacity===.63);
+  // System removal must require a second click and leave the profile alone on Cancel.
+  await p.locator('[data-tab=system]').click();
+  const removeBefore=await p.evaluate(()=>testCalls.filter(x=>x.cmd==='change_companion'&&x.args.action==='remove').length);
+  await p.locator('#companion-remove-9').click();
+  await p.locator('#companion-cancel-9').click();
+  eq(await p.evaluate(()=>testCalls.filter(x=>x.cmd==='change_companion'&&x.args.action==='remove').length),removeBefore);
+  await p.locator('[data-tab=appearance]').click();
+  await click(p,'#btn-tile-fishing');
+  await until(p,()=>testCalls.some(x=>x.cmd==='fishing_command_from_menu'&&x.args.companionId===8&&x.args.cmd.action==='start'));
+  await click(p,'[data-action="open-tail-picker"]');
+  await until(p,()=>testCalls.some(x=>x.cmd==='open_tail_picker_from_menu'&&x.args.companionId===8));
   await p.evaluate(()=>{testState.fail='add';});
   await p.locator('#companion-quick-add').click();
   await until(p,()=>document.querySelector('#companion-quick-error').textContent.includes('injected'));
@@ -201,11 +229,13 @@ async function menuChecks(browser){
 }
 async function renderChecks(browser){
   const width=449,height=378, scale=.83, viewport={width,height};
-  const pair=await Promise.all([browser.newPage({viewport}),browser.newPage({viewport})]);
-  const [main,other]=pair;
+  const pair=await Promise.all(Array.from({length:4},()=>browser.newPage({viewport})));
+  const [main,other,third,fourth]=pair;
   const errors=[
     await mock(main,'main',null,[],{layout:'108',scale}),
     await mock(other,'companion-cat-8',null,[{id:8,skin:'black',visible:true,sizePercent:83,keyboardLayout:'108',renderMode:'2d'}],{privacy:true}),
+    await mock(third,'companion-cat-9',null,[{id:9,skin:'black',visible:true,sizePercent:83,keyboardLayout:'108',renderMode:'2d'}]),
+    await mock(fourth,'companion-cat-10',null,[{id:10,skin:'black',visible:true,sizePercent:83,keyboardLayout:'108',renderMode:'2d'}]),
   ];
   const frame=async(p)=>p.locator('#pet-canvas').evaluate(c=>[c.width,c.height,c.getContext('2d').getImageData(Math.floor(c.width/2),Math.floor(c.height/2),1,1).data.length]);
   for (const p of pair){
@@ -214,6 +244,15 @@ async function renderChecks(browser){
     await until(p,()=>{const c=document.querySelector('#pet-canvas');return c.width>0&&getComputedStyle(c).display!=='none'&&c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data[3]>0;});
   }
   assert.deepEqual(await frame(main),await frame(other));
+  for(const p of pair){
+    await until(p,()=>testCalls.some(x=>x.args?.event==='kuro-opacity-preview'));
+    await p.evaluate(()=>testEmit('kuro-opacity-preview',.45));
+    await until(p,()=>document.querySelector('#pet-canvas').style.opacity==='0.45');
+    await p.evaluate(()=>testEmit('kuro-opacity-preview',null));
+    await until(p,()=>document.querySelector('#pet-canvas').style.opacity==='1');
+    await p.evaluate(()=>{testState.settings.opacity=.63;testEmit('kuro-settings',testState.settings);});
+    await until(p,()=>document.querySelector('#pet-canvas').style.opacity==='0.63');
+  }
   await until(main,()=>testCalls.some(x=>x.args?.event==='kuro-native-tap'));
   await until(other,()=>testCalls.some(x=>x.args?.event==='kuro-companion-native-tap'));
   assert(!(await other.evaluate(()=>testCalls.some(x=>x.args?.event==='kuro-native-tap'))));
@@ -281,13 +320,22 @@ async function communityIsolationChecks(browser){
     await until(companion,()=>testCalls.some(x=>x.cmd==='get_wardrobe_skin_assets'&&x.args.id==='custom'));
     await until(companion,()=>testCalls.some(x=>x.cmd==='plugin:event|listen'&&x.args.event==='kuro-wardrobe'));
     const calls=await companion.evaluate(()=>testCalls.map(x=>x.cmd));
-    for(const cmd of ['get_wardrobe_accessory_spec','get_fishing_state','get_knitting_state','sync_fishing_state','sync_knitting_state']){
+    for(const cmd of ['get_wardrobe_accessory_spec','sync_fishing_state','sync_knitting_state']){
       assert(!calls.includes(cmd),`Companion unexpectedly called ${cmd}`);
     }
     if(i===0) await companion.reload();
   }
   for(const e of errors) assert.deepEqual(e,[]);
-  console.log('PASS same-skin companion never loads main-only community equipment or writes shared progress across reload');
+  await until(companion,()=>testCalls.some(x=>x.cmd==='get_fishing_state')&&testCalls.some(x=>x.cmd==='get_knitting_state'));
+  const owned=await browser.newPage();
+  await mock(owned,'companion-cat-8',null,cats,{...state,outfit:true});
+  await owned.goto(base+'/index.html');
+  await until(owned,()=>testCalls.some(x=>x.cmd==='get_wardrobe_accessory_spec'&&x.args.id==='companion-owned'));
+  await owned.reload();
+  await until(owned,()=>testCalls.some(x=>x.cmd==='get_wardrobe_accessory_spec'&&x.args.id==='companion-owned'));
+  assert(!(await owned.evaluate(()=>testCalls.some(x=>x.cmd==='get_wardrobe_accessory_spec'&&x.args.id==='community-main'))));
+  await owned.close();
+  console.log('PASS same-skin companion isolates its equipment, reloads its own outfit and reads gameplay state for its own window');
   await Promise.all([main.close(),companion.close()]);
 }
 
