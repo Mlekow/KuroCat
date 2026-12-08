@@ -21,6 +21,9 @@ mod obs;
 mod privacy;
 mod progress;
 mod tray;
+#[cfg(any(windows, test))]
+mod companion_transaction;
+mod second_cat;
 #[cfg(target_os = "macos")]
 mod trackpad;
 mod updater;
@@ -1118,6 +1121,7 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             }
         }
     }
+    second_cat::set_visible(app, visible);
     let _ = app.emit("kuro-pet-visibility", visible);
 }
 
@@ -1172,6 +1176,7 @@ pub fn shutdown_pet_windows() {
     APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     obs::shutdown_obs_server();
     if let Some(app) = APP_HANDLE_FOR_SHUTDOWN.get() {
+        second_cat::shutdown(app);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -1361,6 +1366,7 @@ pub struct AppState {
     pub wardrobe: Arc<Mutex<wardrobe::WardrobeState>>,
     pub menu_open: Arc<AtomicBool>,
     pub wardrobe_open: Arc<AtomicBool>,
+    menu_companion: std::sync::atomic::AtomicU32,
     pub menu_anchor_tray: Arc<AtomicBool>,
     tail_picker_bounds: Arc<Mutex<Option<TailPickerBounds>>>,
     pub menu_creating: Arc<AtomicBool>,
@@ -2336,6 +2342,12 @@ fn side_menu_geometry(
         let trimmed_w = (f64::from(pw) * 0.64).round().max(120.0 * sf) as i32;
         pet_rect = (px, py, trimmed_w.min(pw), ph);
     }
+    Some(side_menu_geometry_for_rect(pet_rect, work_area, sf))
+}
+
+fn side_menu_geometry_for_rect(
+    pet_rect: (i32, i32, i32, i32), work_area: (i32, i32, i32, i32), sf: f64,
+) -> (i32, i32, f64, f64, u32, u32) {
     let mon_logical_h = work_area.3 as f64 / sf.max(0.5);
     let menu_logical_h = (mon_logical_h - 24.0).clamp(360.0, 608.0);
     let mw = (SIDE_MENU_LOGICAL_W * sf).round() as i32;
@@ -2343,14 +2355,14 @@ fn side_menu_geometry(
     let gap = (10.0 * sf).round() as i32;
     let pad = (10.0 * sf).round() as i32;
     let (mx, my) = compute_side_menu_pos(pet_rect, work_area, (mw, mh), gap, pad);
-    Some((
+    (
         mx,
         my,
         SIDE_MENU_LOGICAL_W,
         menu_logical_h,
         mw.max(1) as u32,
         mh.max(1) as u32,
-    ))
+    )
 }
 
 /// Computes the AppKit Y-up logical-point frame `(ox, oy, mw, mh)` for the floating menu
@@ -2506,8 +2518,8 @@ fn tray_menu_geometry(
 }
 
 fn reposition_context_menu_if_open(app: &AppHandle) {
-    let tray_anchored = app.state::<AppState>().menu_anchor_tray.load(Ordering::Acquire);
-    if !tray_anchored {
+    let state = app.state::<AppState>();
+    if !state.menu_anchor_tray.load(Ordering::Acquire) && state.menu_companion.load(Ordering::Acquire) == 0 {
         if let Some(menu_win) = app.get_webview_window("menu") {
             if menu_win.is_visible().unwrap_or(false) {
                 if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
@@ -2615,7 +2627,7 @@ pub(crate) async fn open_context_menu_from_tray(app: AppHandle) -> Result<(), St
             None
         }
     };
-    open_context_menu_with_anchor(app, anchor, None).await
+    open_context_menu_with_anchor(app, anchor, None, None).await
 }
 
 /// Toggles the floating `menu.html` panel anchored directly at the taskbar/tray icon click
@@ -2638,7 +2650,7 @@ pub(crate) async fn toggle_context_menu_from_tray(
             return Ok(());
         }
     }
-    open_context_menu_with_anchor(app, anchor, None).await
+    open_context_menu_with_anchor(app, anchor, None, None).await
 }
 
 #[tauri::command]
@@ -2646,13 +2658,34 @@ async fn open_context_menu(
     app: AppHandle,
     visual_bounds: Option<VisualHorizontalBounds>,
 ) -> Result<(), String> {
-    open_context_menu_with_anchor(app, None, visual_bounds).await
+    open_context_menu_with_anchor(app, None, visual_bounds, None).await
+}
+
+#[tauri::command]
+async fn open_companion_context_menu(app: AppHandle, caller: tauri::WebviewWindow) -> Result<(), String> {
+    if !caller.is_visible().unwrap_or(false) {
+        return Err("This companion is not visible.".into());
+    }
+    let interaction = second_cat::get_companion_interaction(app.clone(), caller.clone())
+        .ok_or("No visible companion for this menu.")?;
+    if interaction.locked {
+        return Err("Mouse click-through is locked.".into());
+    }
+    open_context_menu_with_anchor(app, None, None, Some((interaction.id, caller))).await
+}
+
+#[tauri::command]
+fn get_menu_companion_id(app: AppHandle, caller: tauri::WebviewWindow) -> Option<u32> {
+    if caller.label() != "menu" { return None; }
+    let id = app.state::<AppState>().menu_companion.load(Ordering::Acquire);
+    (id != 0).then_some(id)
 }
 
 async fn open_context_menu_with_anchor(
     app: AppHandle,
     tray_anchor: Option<(i32, i32)>,
     visual_bounds: Option<VisualHorizontalBounds>,
+    companion: Option<(u32, tauri::WebviewWindow)>,
 ) -> Result<(), String> {
     close_wardrobe_window_inner(&app);
     #[cfg(target_os = "macos")]
@@ -2666,6 +2699,29 @@ async fn open_context_menu_with_anchor(
             tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app, visual_bounds))
         }
         None => side_menu_geometry(&app, visual_bounds),
+    };
+    #[cfg(windows)]
+    let geom = if let Some((_, cat)) = &companion {
+        let pos = cat.outer_position().map_err(|e| e.to_string())?;
+        let size = cat.outer_size().map_err(|e| e.to_string())?;
+        let monitor = cat.current_monitor().ok().flatten()
+            .or_else(|| cat.primary_monitor().ok().flatten())
+            .ok_or("No monitor for this companion.")?;
+        let work = monitor.work_area();
+        let area = if work.size.width > 0 && work.size.height > 0 {
+            (work.position.x, work.position.y, work.size.width as i32, work.size.height as i32)
+        } else {
+            let p = monitor.position();
+            let size = monitor.size();
+            (p.x, p.y, size.width as i32, size.height as i32)
+        };
+        Some(side_menu_geometry_for_rect(
+            (pos.x, pos.y, size.width as i32, size.height as i32),
+            area,
+            monitor.scale_factor(),
+        ))
+    } else {
+        geom
     };
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let Some((mx, my, lw, lh, phys_w, phys_h)) = geom else {
@@ -2779,13 +2835,8 @@ async fn open_context_menu_with_anchor(
                                 if macos_window::is_menu_still_focused(&w) {
                                     return;
                                 }
-                                let _ = w.hide();
                             }
-                            *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
-                            state.menu_open.store(false, Ordering::Relaxed);
-                            #[cfg(target_os = "macos")]
-                            macos_window::on_menu_closed(&handle);
-                            schedule_side_menu_idle_destroy(handle.clone());
+                            close_context_menu_inner(&handle);
                         });
                     }
                 }
@@ -2793,15 +2844,7 @@ async fn open_context_menu_with_anchor(
                     api.prevent_close();
                     let handle = app_ev.clone();
                     let _ = app_ev.run_on_main_thread(move || {
-                        if let Some(w) = handle.get_webview_window("menu") {
-                            let _ = w.hide();
-                        }
-                        let state = handle.state::<AppState>();
-                        *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
-                        state.menu_open.store(false, Ordering::Relaxed);
-                        #[cfg(target_os = "macos")]
-                        macos_window::on_menu_closed(&handle);
-                        schedule_side_menu_idle_destroy(handle.clone());
+                        close_context_menu_inner(&handle);
                     });
                 }
                 _ => {}
@@ -2812,10 +2855,12 @@ async fn open_context_menu_with_anchor(
 
     let state = app.state::<AppState>();
     *state.menu_opened_at.lock().unwrap() = Instant::now();
+    second_cat::change_menu_scope(&app, companion.as_ref().map_or(0, |(id, _)| *id));
     state
         .menu_anchor_tray
         .store(tray_anchor.is_some(), Ordering::Release);
     state.menu_open.store(true, Ordering::Release);
+    let _ = app.emit("kuro-menu-opened", companion.as_ref().map(|(id, _)| *id));
 
     #[cfg(target_os = "macos")]
     {
@@ -2827,7 +2872,7 @@ async fn open_context_menu_with_anchor(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if tray_anchor.is_some() {
+        if tray_anchor.is_some() || companion.is_some() {
             // Move to target monitor first so mixed-DPI monitors apply the right scale factor,
             // then apply exact physical size and re-pin position cleanly above the taskbar.
             let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
@@ -2850,11 +2895,11 @@ async fn open_context_menu_with_anchor(
             });
         }
     }
-    let _ = app.emit("kuro-menu-opened", ());
     Ok(())
 }
 
 fn close_context_menu_inner(app: &AppHandle) {
+    second_cat::change_menu_scope(app, 0);
     if let Some(menu_win) = app.get_webview_window("menu") {
         let _ = menu_win.hide();
     }
@@ -3432,9 +3477,10 @@ fn open_plaza_url(url: String) -> Result<(), String> {
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PetRuntimeStatus {
+pub(crate) struct PetRuntimeStatus {
     visible: bool,
     paused_guard: bool,
+    companions_supported: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -3457,6 +3503,7 @@ pub struct DisplaySelectorState {
 fn current_pet_runtime_status(app: &AppHandle) -> PetRuntimeStatus {
     PetRuntimeStatus {
         visible: is_pet_visible(app),
+        companions_supported: second_cat::supported(),
         paused_guard: app.state::<AppState>().paused_guard.load(Ordering::SeqCst),
     }
 }
@@ -3589,16 +3636,26 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     }
     handover_stage::cancel(app);
     state.treat_active.store(true, Ordering::Relaxed);
-    let _ = app.emit(
+    let _ = app.emit_to(
+        tauri::EventTarget::window("main"),
         "kuro-treat-feed",
         serde_json::json!({ "action": "start", "flavor": resolved_flavor }),
     );
 }
 
 #[tauri::command]
-async fn start_treat_feed_from_menu(app: AppHandle, flavor: Option<String>) {
+async fn start_treat_feed_from_menu(app: AppHandle, caller: tauri::WebviewWindow, flavor: Option<String>) {
+    let id = get_menu_companion_id(app.clone(), caller);
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        trigger_treat_feed_internal(&app, flavor);
+        if let Some(id) = id {
+            close_context_menu_inner(&app);
+            if let Some(cat) = app.get_webview_window(&format!("companion-cat-{id}")) {
+                let _ = cat.emit_to(tauri::EventTarget::window(cat.label()), "kuro-treat-feed",
+                    serde_json::json!({ "action": "start", "flavor": flavor }));
+            }
+        } else {
+            trigger_treat_feed_internal(&app, flavor);
+        }
     })
     .await;
 }
@@ -5839,6 +5896,11 @@ pub fn reload_and_emit_all(app: &AppHandle) {
     let _ = app.emit("kuro-cats", cats);
     if let Some(w_snap) = reloaded_wardrobe {
         let _ = app.emit("kuro-wardrobe", w_snap);
+    }
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || second_cat::refresh_skins(&handle));
     }
     let _ = app.emit("kuro-settings", disk_settings);
 }
@@ -8260,6 +8322,279 @@ fn should_linux_ctrl_click_through(
         && !suppressed_by_interaction
 }
 
+#[cfg(windows)]
+fn win_restore_topmost_if_allowed(win: &tauri::WebviewWindow, app: &AppHandle) {
+    if !win.is_visible().unwrap_or(false) { return; }
+    let Ok(hwnd) = win.hwnd() else { return; };
+    let state = app.state::<AppState>();
+    let (always_on_top, yield_on_fullscreen) = {
+        let settings = state.settings.lock().unwrap();
+        (settings.always_on_top, settings.yield_on_fullscreen)
+    };
+    if always_on_top && win_detect_fg_yield_action(
+        hwnd.0 as windows_sys::Win32::Foundation::HWND, win_foreground_hwnd(), yield_on_fullscreen,
+    ).decision == WinFgYieldDecision::None {
+        win_gentle_reassert_topmost(win);
+    }
+}
+
+#[cfg(windows)]
+struct WinPetZOrder {
+    zorder_guard: WinZOrderGuardState,
+    last_topmost_check: Instant,
+    last_enum_check: Instant,
+    last_topmost_reassert: Instant,
+    last_demote_at: Instant,
+}
+
+#[cfg(windows)]
+impl Default for WinPetZOrder {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            zorder_guard: WinZOrderGuardState::default(),
+            last_topmost_check: now - Duration::from_secs(1),
+            last_enum_check: now - Duration::from_secs(4),
+            last_topmost_reassert: now - Duration::from_secs(35),
+            last_demote_at: now - Duration::from_secs(5),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WinPetZOrder {
+    // Shared by the main cat and each companion. Exclusive fullscreen demotion
+    // and notification/overlay rules are evaluated against this specific HWND.
+    fn tick(
+        &mut self,
+        app: &AppHandle,
+        window_label: &str,
+        win_our_hwnd_opt: Option<windows_sys::Win32::Foundation::HWND>,
+        fg_raw: windows_sys::Win32::Foundation::HWND,
+        heavy_gpu_now: bool,
+        enabled: bool,
+        always_on_top: bool,
+        yield_on_fullscreen: bool,
+        is_win7_ulw: bool,
+    ) {
+        if enabled {
+            let fg_id = fg_raw as isize;
+            self.zorder_guard.on_foreground_observed(fg_id);
+            let need_check = self.zorder_guard
+                .should_run_guard_tick(self.last_topmost_check.elapsed(), heavy_gpu_now);
+            if need_check {
+                self.last_topmost_check = Instant::now();
+                if let Some(our_hwnd) = win_our_hwnd_opt {
+                    if !win_is_iconic(our_hwnd) {
+                        let fg_check =
+                            win_detect_fg_yield_action(our_hwnd, fg_raw, yield_on_fullscreen);
+                        let fg_yield_active = fg_check.decision != WinFgYieldDecision::None;
+                        let our_is_topmost = win_is_topmost(our_hwnd);
+                        let lost_topmost = !self.zorder_guard.yielded_notopmost && !our_is_topmost;
+                        let run_enum = self.zorder_guard.should_run_enum_scan(
+                            heavy_gpu_now,
+                            fg_yield_active,
+                            lost_topmost,
+                            self.last_enum_check.elapsed(),
+                            self.last_topmost_reassert.elapsed(),
+                        );
+                        self.zorder_guard.fg_just_changed = false;
+
+                        let yield_res = match fg_check.decision {
+                            WinFgYieldDecision::DemoteD3dExclusive => WinYieldScanResult {
+                                action: WinYieldAction::DemoteBehind {
+                                    target: fg_id,
+                                    from_fg: true,
+                                    is_d3d_exclusive: true,
+                                },
+                                fg_above_our: false,
+                            },
+                            WinFgYieldDecision::DemoteFullscreenOrRdp => WinYieldScanResult {
+                                action: WinYieldAction::DemoteBehind {
+                                    target: fg_id,
+                                    from_fg: true,
+                                    is_d3d_exclusive: false,
+                                },
+                                fg_above_our: false,
+                            },
+                            WinFgYieldDecision::None => {
+                                if run_enum {
+                                    self.last_enum_check = Instant::now();
+                                    win_scan_yield_windows(
+                                        our_hwnd,
+                                        fg_raw,
+                                        &fg_check,
+                                        heavy_gpu_now,
+                                    )
+                                } else {
+                                    WinYieldScanResult {
+                                        action: WinYieldAction::None,
+                                        fg_above_our: false,
+                                    }
+                                }
+                            }
+                        };
+
+                        match yield_res.action {
+                            WinYieldAction::DemoteBehind {
+                                target: target_raw,
+                                from_fg,
+                                is_d3d_exclusive,
+                            } => {
+                                self.zorder_guard.reassert_attempts = 0;
+                                self.zorder_guard.pending_verify = false;
+                                let needs_demote = should_issue_demote(
+                                    self.zorder_guard.yielded_notopmost,
+                                    self.zorder_guard.yielded_target_hwnd,
+                                    target_raw,
+                                    our_is_topmost,
+                                    is_d3d_exclusive,
+                                    self.last_demote_at.elapsed(),
+                                );
+                                self.zorder_guard.yielded_notopmost = true;
+                                self.zorder_guard.yielded_by_fg = from_fg;
+                                self.zorder_guard.yielded_d3d_exclusive = is_d3d_exclusive;
+                                self.zorder_guard.yielded_target_hwnd = target_raw;
+                                if needs_demote {
+                                    self.last_demote_at = Instant::now();
+                                    if is_win7_ulw {
+                                        win7_layered::set_always_on_top(false);
+                                        win_place_below_hwnd(
+                                            our_hwnd,
+                                            target_raw as windows_sys::Win32::Foundation::HWND,
+                                            true,
+                                        );
+                                    } else {
+                                        let app_for_yield = app.clone();
+                                        let label = window_label.to_owned();
+                                        let _ = app.run_on_main_thread(move || {
+                                            if let Some(w) =
+                                                app_for_yield.get_webview_window(&label)
+                                            {
+                                                if let Ok(h) = w.hwnd() {
+                                                    win_place_below_hwnd(
+                                                        h.0 as windows_sys::Win32::Foundation::HWND,
+                                                        target_raw
+                                                            as windows_sys::Win32::Foundation::HWND,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            WinYieldAction::PlaceBelowTopmost(target_raw) => {
+                                self.zorder_guard.pending_verify = false;
+                                if !heavy_gpu_now {
+                                    self.zorder_guard.reassert_attempts = 0;
+                                }
+                                if is_win7_ulw {
+                                    win_place_below_hwnd(
+                                        our_hwnd,
+                                        target_raw as windows_sys::Win32::Foundation::HWND,
+                                        false,
+                                    );
+                                } else {
+                                    let app_for_yield = app.clone();
+                                        let label = window_label.to_owned();
+                                    let _ = app.run_on_main_thread(move || {
+                                        if let Some(w) =
+                                            app_for_yield.get_webview_window(&label)
+                                        {
+                                            if let Ok(h) = w.hwnd() {
+                                                win_place_below_hwnd(
+                                                    h.0 as windows_sys::Win32::Foundation::HWND,
+                                                    target_raw
+                                                        as windows_sys::Win32::Foundation::HWND,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            WinYieldAction::HoldBelow => {
+                                self.zorder_guard.pending_verify = false;
+                                if !heavy_gpu_now {
+                                    self.zorder_guard.reassert_attempts = 0;
+                                }
+                            }
+                            WinYieldAction::None => {
+                                if self.zorder_guard.yielded_notopmost && run_enum {
+                                    self.zorder_guard.clear_yield();
+                                    self.zorder_guard.reassert_attempts = 0;
+                                    if is_win7_ulw {
+                                        win7_layered::set_always_on_top(true);
+                                    } else {
+                                        let app_for_top = app.clone();
+                                        let label = window_label.to_owned();
+                                        let _ = app.run_on_main_thread(move || {
+                                            if let Some(w) =
+                                                app_for_top.get_webview_window(&label)
+                                            {
+                                                win_restore_topmost_if_allowed(&w, &app_for_top);
+                                            }
+                                        });
+                                    }
+                                    self.last_topmost_reassert = Instant::now();
+                                } else if !self.zorder_guard.yielded_notopmost {
+                                    let fg_above =
+                                        !lost_topmost && run_enum && yield_res.fg_above_our;
+
+                                    if !lost_topmost && !fg_above {
+                                        if run_enum {
+                                            self.zorder_guard.on_enum_clean_topmost(
+                                                heavy_gpu_now,
+                                                self.last_topmost_reassert.elapsed(),
+                                            );
+                                        }
+                                    } else if run_enum
+                                        && self.zorder_guard.can_reassert_now(
+                                            lost_topmost,
+                                            heavy_gpu_now,
+                                            self.last_topmost_reassert.elapsed(),
+                                        )
+                                    {
+                                        if is_win7_ulw {
+                                            win7_layered::reassert_topmost();
+                                        } else {
+                                            let app_for_top = app.clone();
+                                            let label = window_label.to_owned();
+                                            let _ = app.run_on_main_thread(move || {
+                                                if let Some(w) =
+                                                    app_for_top.get_webview_window(&label)
+                                                {
+                                                    win_restore_topmost_if_allowed(&w, &app_for_top);
+                                                }
+                                            });
+                                        }
+                                        self.last_topmost_reassert = Instant::now();
+                                        self.zorder_guard.record_reassert(heavy_gpu_now);
+                                    } else if run_enum
+                                        && self.zorder_guard.reassert_attempts
+                                            >= WinZOrderGuardState::max_reassert_attempts(
+                                                heavy_gpu_now,
+                                            )
+                                    {
+                                        self.zorder_guard.pending_verify = false;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.zorder_guard.fg_just_changed = false;
+                    }
+                } else {
+                    self.zorder_guard.fg_just_changed = false;
+                }
+            }
+        } else {
+            self.zorder_guard.on_guard_suspended(always_on_top);
+        }
+    }
+}
+
 fn start_hit_test_loop(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
@@ -8292,15 +8627,11 @@ fn start_hit_test_loop(
         #[cfg(windows)]
         let mut last_drift_check = Instant::now() - Duration::from_secs(1);
         #[cfg(windows)]
-        let mut zorder_guard = WinZOrderGuardState::default();
+        let mut main_zorder = WinPetZOrder::default();
         #[cfg(windows)]
-        let mut last_topmost_check = Instant::now() - Duration::from_secs(1);
+        let mut companion_zorder = std::collections::HashMap::<String, (isize, WinPetZOrder)>::new();
         #[cfg(windows)]
-        let mut last_enum_check = Instant::now() - Duration::from_secs(4);
-        #[cfg(windows)]
-        let mut last_topmost_reassert = Instant::now() - Duration::from_secs(35);
-        #[cfg(windows)]
-        let mut last_demote_at = Instant::now() - Duration::from_secs(5);
+        let mut last_companion_zorder = Instant::now();
         #[cfg(windows)]
         let mut win_lbtn_was_down = false;
         #[cfg(windows)]
@@ -8857,233 +9188,28 @@ fn start_hit_test_loop(
             let is_treat = treat_active.load(Ordering::Relaxed);
             let is_fishing = fishing_active.load(Ordering::Relaxed);
 
-            // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
-            // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
-            //   (`QUNS_RUNNING_D3D_FULL_SCREEN`) on the same monitor so repeated `HWND_TOPMOST`
-            //   battles never break exclusive swapchains or trigger stutter / DXGI device-lost crashes.
-            // - Yields below fullscreen Remote Desktop (`mstsc.exe`, etc.), fullscreen apps (when
-            //   `yield_on_fullscreen` is enabled), visible Windows 10/11 system flyouts, and
-            //   overlapping topmost notification toasts without hiding the pet.
-            // - Restores `HWND_TOPMOST` promptly once the exclusive game / Remote Desktop / flyout closes.
-            // - Throttles `EnumWindows` and strictly caps per-HWND `SetWindowPos(HWND_TOPMOST)`
-            //   retries during active borderless games / heavy GPU apps to prevent Z-order fighting.
             #[cfg(windows)]
-            if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
-                let fg_raw = win_foreground_hwnd();
-                let fg_id = fg_raw as isize;
-                zorder_guard.on_foreground_observed(fg_id);
-                let heavy_gpu_now = game_detect::is_heavy_gpu_app_active();
-                let need_check = zorder_guard
-                    .should_run_guard_tick(last_topmost_check.elapsed(), heavy_gpu_now);
-                if need_check {
-                    last_topmost_check = Instant::now();
-                    if let Some(our_hwnd) = win_our_hwnd_opt {
-                        if !win_is_iconic(our_hwnd) {
-                            let fg_check =
-                                win_detect_fg_yield_action(our_hwnd, fg_raw, yield_on_fullscreen);
-                            let fg_yield_active = fg_check.decision != WinFgYieldDecision::None;
-                            let our_is_topmost = win_is_topmost(our_hwnd);
-                            let lost_topmost = !zorder_guard.yielded_notopmost && !our_is_topmost;
-                            let run_enum = zorder_guard.should_run_enum_scan(
-                                heavy_gpu_now,
-                                fg_yield_active,
-                                lost_topmost,
-                                last_enum_check.elapsed(),
-                                last_topmost_reassert.elapsed(),
-                            );
-                            zorder_guard.fg_just_changed = false;
-
-                            let yield_res = match fg_check.decision {
-                                WinFgYieldDecision::DemoteD3dExclusive => WinYieldScanResult {
-                                    action: WinYieldAction::DemoteBehind {
-                                        target: fg_id,
-                                        from_fg: true,
-                                        is_d3d_exclusive: true,
-                                    },
-                                    fg_above_our: false,
-                                },
-                                WinFgYieldDecision::DemoteFullscreenOrRdp => WinYieldScanResult {
-                                    action: WinYieldAction::DemoteBehind {
-                                        target: fg_id,
-                                        from_fg: true,
-                                        is_d3d_exclusive: false,
-                                    },
-                                    fg_above_our: false,
-                                },
-                                WinFgYieldDecision::None => {
-                                    if run_enum {
-                                        last_enum_check = Instant::now();
-                                        win_scan_yield_windows(
-                                            our_hwnd,
-                                            fg_raw,
-                                            &fg_check,
-                                            heavy_gpu_now,
-                                        )
-                                    } else {
-                                        WinYieldScanResult {
-                                            action: WinYieldAction::None,
-                                            fg_above_our: false,
-                                        }
-                                    }
-                                }
-                            };
-
-                            match yield_res.action {
-                                WinYieldAction::DemoteBehind {
-                                    target: target_raw,
-                                    from_fg,
-                                    is_d3d_exclusive,
-                                } => {
-                                    zorder_guard.reassert_attempts = 0;
-                                    zorder_guard.pending_verify = false;
-                                    let needs_demote = should_issue_demote(
-                                        zorder_guard.yielded_notopmost,
-                                        zorder_guard.yielded_target_hwnd,
-                                        target_raw,
-                                        our_is_topmost,
-                                        is_d3d_exclusive,
-                                        last_demote_at.elapsed(),
-                                    );
-                                    zorder_guard.yielded_notopmost = true;
-                                    zorder_guard.yielded_by_fg = from_fg;
-                                    zorder_guard.yielded_d3d_exclusive = is_d3d_exclusive;
-                                    zorder_guard.yielded_target_hwnd = target_raw;
-                                    if needs_demote {
-                                        last_demote_at = Instant::now();
-                                        if is_win7_ulw {
-                                            win7_layered::set_always_on_top(false);
-                                            win_place_below_hwnd(
-                                                our_hwnd,
-                                                target_raw as windows_sys::Win32::Foundation::HWND,
-                                                true,
-                                            );
-                                        } else {
-                                            let app_for_yield = app.clone();
-                                            let _ = app.run_on_main_thread(move || {
-                                                if let Some(w) =
-                                                    app_for_yield.get_webview_window("main")
-                                                {
-                                                    if let Ok(h) = w.hwnd() {
-                                                        win_place_below_hwnd(
-                                                            h.0 as windows_sys::Win32::Foundation::HWND,
-                                                            target_raw
-                                                                as windows_sys::Win32::Foundation::HWND,
-                                                            true,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                                WinYieldAction::PlaceBelowTopmost(target_raw) => {
-                                    zorder_guard.pending_verify = false;
-                                    if !heavy_gpu_now {
-                                        zorder_guard.reassert_attempts = 0;
-                                    }
-                                    if is_win7_ulw {
-                                        win_place_below_hwnd(
-                                            our_hwnd,
-                                            target_raw as windows_sys::Win32::Foundation::HWND,
-                                            false,
-                                        );
-                                    } else {
-                                        let app_for_yield = app.clone();
-                                        let _ = app.run_on_main_thread(move || {
-                                            if let Some(w) =
-                                                app_for_yield.get_webview_window("main")
-                                            {
-                                                if let Ok(h) = w.hwnd() {
-                                                    win_place_below_hwnd(
-                                                        h.0 as windows_sys::Win32::Foundation::HWND,
-                                                        target_raw
-                                                            as windows_sys::Win32::Foundation::HWND,
-                                                        false,
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
-                                WinYieldAction::HoldBelow => {
-                                    zorder_guard.pending_verify = false;
-                                    if !heavy_gpu_now {
-                                        zorder_guard.reassert_attempts = 0;
-                                    }
-                                }
-                                WinYieldAction::None => {
-                                    if zorder_guard.yielded_notopmost && run_enum {
-                                        zorder_guard.clear_yield();
-                                        zorder_guard.reassert_attempts = 0;
-                                        if is_win7_ulw {
-                                            win7_layered::set_always_on_top(true);
-                                        } else {
-                                            let app_for_top = app.clone();
-                                            let _ = app.run_on_main_thread(move || {
-                                                if let Some(w) =
-                                                    app_for_top.get_webview_window("main")
-                                                {
-                                                    if w.is_visible().unwrap_or(false) {
-                                                        win_gentle_reassert_topmost(&w);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        last_topmost_reassert = Instant::now();
-                                    } else if !zorder_guard.yielded_notopmost {
-                                        let fg_above =
-                                            !lost_topmost && run_enum && yield_res.fg_above_our;
-
-                                        if !lost_topmost && !fg_above {
-                                            if run_enum {
-                                                zorder_guard.on_enum_clean_topmost(
-                                                    heavy_gpu_now,
-                                                    last_topmost_reassert.elapsed(),
-                                                );
-                                            }
-                                        } else if run_enum
-                                            && zorder_guard.can_reassert_now(
-                                                lost_topmost,
-                                                heavy_gpu_now,
-                                                last_topmost_reassert.elapsed(),
-                                            )
-                                        {
-                                            if is_win7_ulw {
-                                                win7_layered::reassert_topmost();
-                                            } else {
-                                                let app_for_top = app.clone();
-                                                let _ = app.run_on_main_thread(move || {
-                                                    if let Some(w) =
-                                                        app_for_top.get_webview_window("main")
-                                                    {
-                                                        if w.is_visible().unwrap_or(false) {
-                                                            win_gentle_reassert_topmost(&w);
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                            last_topmost_reassert = Instant::now();
-                                            zorder_guard.record_reassert(heavy_gpu_now);
-                                        } else if run_enum
-                                            && zorder_guard.reassert_attempts
-                                                >= WinZOrderGuardState::max_reassert_attempts(
-                                                    heavy_gpu_now,
-                                                )
-                                        {
-                                            zorder_guard.pending_verify = false;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            zorder_guard.fg_just_changed = false;
+            {
+                let fg = win_foreground_hwnd();
+                let heavy_gpu = game_detect::is_heavy_gpu_app_active();
+                let enabled = always_on_top && !is_menu && picker_bounds.is_none() && !is_drag;
+                main_zorder.tick(&app, "main", win_our_hwnd_opt, fg, heavy_gpu, enabled, always_on_top,
+                    yield_on_fullscreen, is_win7_ulw);
+                if second_cat::supported() && last_companion_zorder.elapsed() >= Duration::from_millis(80) {
+                    last_companion_zorder = Instant::now();
+                    companion_zorder.retain(|label, _| app.get_webview_window(label).is_some());
+                    for cat in second_cat::visible_windows(&app) {
+                        let Ok(hwnd) = cat.hwnd() else { continue; };
+                        let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                        let entry = companion_zorder.entry(cat.label().to_owned())
+                            .or_insert_with(|| (hwnd as isize, WinPetZOrder::default()));
+                        if entry.0 != hwnd as isize {
+                            *entry = (hwnd as isize, WinPetZOrder::default());
                         }
-                    } else {
-                        zorder_guard.fg_just_changed = false;
+                        entry.1.tick(&app, cat.label(), Some(hwnd), fg, heavy_gpu,
+                            enabled && !second_cat::is_dragging(), always_on_top, yield_on_fullscreen, false);
                     }
                 }
-            } else {
-                zorder_guard.on_guard_suspended(always_on_top);
             }
             // Cross-platform #40 Remote Desktop & exclusive/fullscreen Metal game yield for macOS:
             // temporarily drop from `NSStatusWindowLevel` to `NSNormalWindowLevel` while a Remote
@@ -9131,6 +9257,8 @@ fn start_hit_test_loop(
             }
             let alt_override = input_hook::is_alt_pressed();
             let effective_locked = locked && !alt_override;
+            #[cfg(windows)]
+            second_cat::emit_cursor(&app, cx, cy, alt_override);
 
             // Map window-relative (rx, ry) into exact pet-local (pet_rx, pet_ry):
             // - In 2D mode (and Win7 ULW), when the window hits a min floor larger than `base * scale`,
@@ -9310,7 +9438,7 @@ fn start_hit_test_loop(
                                 let client_x = (px - win_x) as f64 / sf.max(0.1);
                                 let client_y = (py - win_y) as f64 / sf.max(0.1);
                                 let _ = app.emit_to(
-                                    "main",
+                                    tauri::EventTarget::window(win.label()),
                                     "kuro-native-tap",
                                     serde_json::json!({
                                         "clientX": client_x,
@@ -9452,7 +9580,7 @@ fn start_hit_test_loop(
                             let client_x = px - (win_x as f64 * inv_sf);
                             let client_y = py - (win_y as f64 * inv_sf);
                             let _ = app.emit_to(
-                                "main",
+                                tauri::EventTarget::window(win.label()),
                                 "kuro-native-tap",
                                 serde_json::json!({
                                     "clientX": client_x,
@@ -10544,6 +10672,7 @@ pub fn run() {
             wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
             menu_open,
             wardrobe_open: Arc::new(AtomicBool::new(false)),
+            menu_companion: std::sync::atomic::AtomicU32::new(0),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
             tail_picker_bounds: Arc::new(Mutex::new(None)),
             menu_creating,
@@ -10868,7 +10997,11 @@ pub fn run() {
             // Forward settings / cats / privacy / game / tablet / gamepad broadcasts to OBS SSE
             // clients BEFORE starting background watchers so immediate T=0ms startup snapshots
             // (e.g. when AutoCAD is already foreground) are never missed by OBS mirrors.
-            handle.listen("kuro-settings", |ev| {
+            #[cfg(windows)]
+            let second_cat_handle = handle.clone();
+            handle.listen("kuro-settings", move |ev| {
+                #[cfg(windows)]
+                second_cat::request_settings_refresh(&second_cat_handle);
                 obs::broadcast_raw("settings", ev.payload());
             });
             handle.listen("kuro-cats", |ev| {
@@ -10961,6 +11094,7 @@ pub fn run() {
             if should_hide_desktop_pet(&s) {
                 set_pet_visible(&handle, false);
             }
+            second_cat::start(handle.clone());
 
             if std::env::args().any(|a| a == "--demo") {
                 let demo_handle = handle.clone();
@@ -11066,6 +11200,10 @@ pub fn run() {
             update_settings,
             set_autostart_mode,
             open_context_menu,
+            open_companion_context_menu,
+            get_menu_companion_id,
+            second_cat::get_companion_interaction,
+            second_cat::start_companion_drag,
             close_context_menu,
             open_wardrobe_window,
             close_wardrobe_window,
@@ -11084,6 +11222,9 @@ pub fn run() {
             delete_wardrobe_thumb_prefix,
             open_plaza_url,
             get_pet_runtime_status,
+            second_cat::get_companion_profiles,
+            second_cat::preview_companion_scale,
+            second_cat::change_companion,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
             get_display_selector_state,

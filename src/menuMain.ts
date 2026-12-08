@@ -1,3 +1,4 @@
+import type { CompanionProfile } from './companionProfile';
 import './style.css';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
@@ -139,6 +140,7 @@ interface AdminStatus {
 interface PetRuntimeStatus {
   visible: boolean;
   pausedGuard: boolean;
+  companionsSupported?: boolean;
 }
 
 interface DisplayOption {
@@ -310,6 +312,8 @@ let isWin7UlwMode = false;
 let recordingPauseHotkey = false;
 let nameTagComposing = false;
 let nameTagDebounceTimer: number | null = null;
+let pendingNameTag: (() => void) | null = null;
+let tagEdits = Promise.resolve();
 let lastSyncedTagBreed = '';
 
 const menuEl = document.getElementById('context-menu') as HTMLDivElement;
@@ -665,14 +669,20 @@ function renderFooterUpdateState(customLabel?: string, ready = false): void {
 }
 
 function closeMenu(): void {
+  flushPendingNameTag();
   void invoke('close_context_menu');
 }
 
 function updateScaleSliderVisual(scaleVal: number): void {
-  const pctNum = Math.round(Math.max(20, Math.min(150, scaleVal * 100)));
+  const minimum = 20;
+  const pctNum = Math.round(Math.max(minimum, Math.min(150, scaleVal * 100)));
   if (scaleSliderEl) {
+    scaleSliderEl.min = String(minimum);
+    scaleSliderEl.step = '1';
     scaleSliderEl.value = String(pctNum);
-    const fillPct = ((pctNum - 20) / (150 - 20)) * 100;
+    const fillPct = ((pctNum - minimum) / (150 - minimum)) * 100;
+    const tick = document.getElementById('scale-min-tick');
+    if (tick) tick.textContent = `${minimum}%`;
     scaleSliderEl.style.setProperty('--pct', `${fillPct.toFixed(1)}%`);
   }
   if (scaleValueEl) {
@@ -747,7 +757,7 @@ function renderBreedPills(): void {
     btnBreedCollapseEl.setAttribute('aria-expanded', breedCollapsed ? 'false' : 'true');
   }
 
-  const activeCat = visibleAll.find((c) => c.id === settings.catBreed) ?? visibleAll[0];
+  const activeCat = visibleAll.find((c) => c.id === (activeMenuCompanion()?.skin ?? settings.catBreed)) ?? visibleAll[0];
   if (breedActivePreviewEl) {
     breedActivePreviewEl.textContent = activeCat ? formatBreedPillLabel(activeCat) : '';
     breedActivePreviewEl.classList.toggle('hidden', !breedCollapsed || !activeCat);
@@ -784,7 +794,7 @@ function renderBreedPills(): void {
 
     const accent = cat.accentColor || (cat.id === 'ragdoll' ? '#7ac7ff' : '#c8f538');
     btn.style.setProperty('--pill-accent', accent);
-    const isActive = cat.id === settings.catBreed;
+    const isActive = cat.id === (activeMenuCompanion()?.skin ?? settings.catBreed);
     btn.classList.toggle('active', isActive);
     if (isActive) activeBtn = btn;
     breedPillsEl.appendChild(btn);
@@ -1194,7 +1204,7 @@ function syncFishingUI(): void {
 }
 
 function syncInteractCollapseUI(): void {
-  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
+  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(activeMenuCompanion()?.keyboardLayout ?? settings.keyboardLayout);
   const kbLabelKey =
     kbLayout === '98'
       ? 'menu.kb_98_short'
@@ -1301,10 +1311,223 @@ function setToggleSwitch(id: string, on: boolean): void {
   el.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
+let companionProfiles: CompanionProfile[] = [];
+let companionsBusy = false;
+let companionsIdle = Promise.resolve();
+let companionsLoaded = false;
+let menuCompanionId: number | null = null;
+let menuOpenVersion = 0;
+let confirmingRemoveId: number | null = null;
+const activeMenuCompanion = () => companionProfiles.find((p) => p.id === menuCompanionId);
+
+function flushPendingNameTag(): void {
+  if (nameTagDebounceTimer !== null) window.clearTimeout(nameTagDebounceTimer);
+  nameTagDebounceTimer = null;
+  const commit = pendingNameTag;
+  pendingNameTag = null;
+  commit?.();
+}
+
+function setMenuScope(id: number | null): void {
+  flushPendingNameTag();
+  menuCompanionId = id;
+  confirmingRemoveId = null;
+  sliderDragging = false;
+  shouldScrollActiveBreed = true;
+}
+
+function tagTarget(): { companionId: number | null; skin: string } | null {
+  const pet = activeMenuCompanion();
+  if (menuCompanionId !== null && !pet) return null;
+  return { companionId: pet?.id ?? null, skin: ((pet?.skin ?? settings.catBreed) || 'black').trim() };
+}
+
+function queueTagEdit(
+  target: NonNullable<ReturnType<typeof tagTarget>>,
+  patch: Partial<CatNameTagEntry>,
+  autoCollar = false,
+): void {
+  const { companionId, skin } = target;
+  if (isNonCatBreedId(skin)) return;
+  tagEdits = tagEdits.then(async () => {
+    if (companionId !== null) await companionsIdle;
+    const pet = companionId === null ? undefined : companionProfiles.find((p) => p.id === companionId);
+    if (companionId !== null && !pet) return;
+    const cat = catList.find((c) => c.id === skin);
+    const tags = pet ? pet.catNameTags : settings.catNameTags;
+    const entry = resolveCatNameTagEntry(skin, tags, cat?.name, cat?.builtin !== false);
+    const next = { ...entry, ...patch };
+    if (next.name === entry.name && next.hidden === entry.hidden && next.material === entry.material) return;
+    const color = pet?.collarColor ?? settings.collarColor ?? 'none';
+    const collarColor = autoCollar && next.name && color === 'none' ? 'red' : undefined;
+    if (companionId !== null) {
+      await changeCompanions({ action: 'set', id: companionId, nameTag: { skin, entry: next }, collarColor });
+    } else {
+      await applySettingsPatch({catNameTags: { ...tags, [skin]: next }, ...(collarColor ? { collarColor } : {})});
+    }
+  }).catch(console.warn);
+}
+
+function renderMenuScope(): void {
+  const profile = activeMenuCompanion();
+  // Import/equip commands from upstream wardrobe mutate the main pet.
+  // Companions select an imported shared-catalog skin in the normal picker.
+  const wardrobeStrip = document.getElementById('inline-wardrobe-strip');
+  wardrobeStrip?.classList.toggle('companion-main-only', menuCompanionId !== null);
+  if (wardrobeStrip) wardrobeStrip.inert = menuCompanionId !== null;
+  const actions = document.getElementById('companion-quick-actions');
+  const add = document.querySelector<HTMLButtonElement>('#companion-quick-add');
+  const remove = document.querySelector<HTMLButtonElement>('#companion-quick-remove');
+  const cancel = document.querySelector<HTMLButtonElement>('#companion-quick-cancel');
+  const confirming = profile !== undefined && confirmingRemoveId === profile.id;
+  actions?.classList.toggle('hidden', !petRuntimeStatus.companionsSupported);
+  if (add) add.disabled = !companionsLoaded || companionsBusy || companionProfiles.length >= 3;
+  if (remove) {
+    remove.classList.toggle('hidden', !profile);
+    remove.disabled = companionsBusy;
+    remove.textContent = t(confirming ? 'menu.companion_confirm_remove' : 'menu.companion_quick_remove');
+  }
+  cancel?.classList.toggle('hidden', !confirming);
+  const scope = document.getElementById('companion-menu-scope');
+  if (!scope) return;
+  scope.classList.toggle('hidden', menuCompanionId === null);
+  if (menuCompanionId !== null) {
+    const index = companionProfiles.findIndex((p) => p.id === menuCompanionId);
+    scope.textContent = index < 0 ? t('menu.companion_menu_unavailable')
+      : t('menu.companion_menu_scope', { number: index + 2 });
+  }
+  const visibility = document.getElementById('companion-menu-visibility');
+  if (visibility) {
+    visibility.textContent = t(menuCompanionId === null ? 'menu.toggle_pet_visible' : 'menu.companion_menu_visibility');
+  }
+  if (scaleSliderEl) scaleSliderEl.disabled = menuCompanionId !== null && (!activeMenuCompanion() || companionsBusy);
+  if (scaleValueEl) scaleValueEl.disabled = menuCompanionId !== null && (!activeMenuCompanion() || companionsBusy);
+}
+
+
+async function refreshCompanions(): Promise<void> {
+  if (!petRuntimeStatus.companionsSupported) return;
+  companionProfiles = await invoke<CompanionProfile[]>('get_companion_profiles');
+  companionsLoaded = true;
+}
+
+function renderCompanionManager(): void {
+  const panel = document.getElementById('companion-manager');
+  const rows = document.getElementById('companion-rows');
+  const add = document.querySelector<HTMLButtonElement>('#companion-add');
+  if (!panel || !rows || !add) return;
+  panel.classList.toggle('hidden', !petRuntimeStatus.companionsSupported);
+  if (!petRuntimeStatus.companionsSupported) return;
+  add.disabled = !companionsLoaded || companionsBusy || companionProfiles.length >= 3;
+  rows.replaceChildren();
+  const addRow = (profile: CompanionProfile | null, index: number) => {
+    const row = document.createElement('div');
+    row.className = 'companion-row';
+    const name = document.createElement('label');
+    name.htmlFor = `companion-skin-${profile?.id ?? 'main'}`;
+    name.textContent = profile ? t('menu.companion_item', { number: index + 2 }) : t('menu.companion_main');
+    const controls = document.createElement('div');
+    controls.className = 'companion-controls';
+    const select = document.createElement('select');
+    select.id = name.htmlFor;
+    select.className = 'lang-select';
+    select.disabled = companionsBusy;
+    const selectedId = profile?.skin ?? settings.catBreed;
+    if (profile && !catList.some((skin) => skin.id === selectedId)) {
+      const missing = document.createElement('option');
+      missing.value = selectedId;
+      missing.textContent = t('menu.companion_skin_missing', { id: selectedId });
+      missing.disabled = true;
+      missing.selected = true;
+      select.append(missing);
+    }
+    for (const skin of catList) {
+      const option = document.createElement('option');
+      option.value = skin.id;
+      option.textContent = localizeBreedName(skin.id, skin.name, skin.builtin);
+      option.selected = skin.id === selectedId;
+      select.append(option);
+    }
+    select.addEventListener('change', () => {
+      if (profile) void changeCompanions({ action: 'set', id: profile.id, skin: select.value });
+      else void applySettingsPatch({ catBreed: select.value });
+    });
+    controls.append(select);
+    if (profile) {
+      const size = document.createElement('input');
+      size.type = 'number';
+      size.min = '20';
+      size.max = '150';
+      size.step = '1';
+      size.className = 'lang-select';
+      size.id = `companion-size-${profile.id}`;
+      size.disabled = companionsBusy;
+      size.setAttribute('aria-label', t('menu.companion_size'));
+      size.value = String(profile.sizePercent ?? 100);
+      size.addEventListener('change', () => {
+        if (!size.valueAsNumber || !size.validity.valid) {
+          size.value = String(profile.sizePercent ?? 100);
+          return;
+        }
+        void changeCompanions({ action: 'set', id: profile.id, sizePercent: size.valueAsNumber });
+      });
+      controls.append(size);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.disabled = companionsBusy;
+      toggle.textContent = t(profile.visible ? 'menu.companion_hide' : 'menu.companion_show');
+      toggle.addEventListener('click', () => void changeCompanions({
+        action: 'set', id: profile.id, visible: !profile.visible,
+      }));
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.disabled = companionsBusy;
+      remove.textContent = t('menu.companion_remove');
+      remove.addEventListener('click', () => void changeCompanions({ action: 'remove', id: profile.id }));
+      controls.append(toggle, remove);
+    }
+    row.append(name, controls);
+    rows.append(row);
+  };
+  addRow(null, 0);
+  companionProfiles.forEach(addRow);
+}
+
+async function changeCompanions(
+  command: { action: 'add' | 'set' | 'remove' | 'reset'; id?: number; skin?: string; visible?: boolean; sizePercent?: number; keyboardLayout?: KeyboardLayoutId; renderMode?: '2d' | '3d'; collarColor?: string; nameTag?: {skin: string; entry: CatNameTagEntry} },
+): Promise<boolean> {
+  if (companionsBusy || !companionsLoaded) return false;
+  companionsBusy = true;
+  let finish!: () => void;
+  companionsIdle = new Promise<void>((resolve) => { finish = resolve; });
+  const error = document.getElementById('companion-error');
+  const quickError = document.getElementById('companion-quick-error');
+  if (error) error.textContent = '';
+  if (quickError) quickError.textContent = '';
+  renderMenuScope();
+  renderCompanionManager();
+  try {
+    companionProfiles = await invoke<CompanionProfile[]>('change_companion', command);
+    return true;
+  } catch (reason) {
+    if (error) error.textContent = `${t('menu.companion_error')} ${String(reason)}`;
+    if (quickError) quickError.textContent = `${t('menu.companion_error')} ${String(reason)}`;
+    await refreshCompanions().catch(console.warn);
+    return false;
+  } finally {
+    companionsBusy = false;
+    finish();
+    syncUI();
+  }
+}
+
 function syncPetRuntimeUI(): void {
-  setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
+  const companion = activeMenuCompanion();
+  setToggleSwitch('sw-pet-visible', (menuCompanionId === null ? petRuntimeStatus.visible : Boolean(companion?.visible)) && !petRuntimeStatus.pausedGuard);
   setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
   syncInteractCollapseUI();
+  renderCompanionManager();
+  renderMenuScope();
 
   if (petStatusBannerEl) {
     const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
@@ -1508,7 +1731,7 @@ function syncUI(): void {
   }
 
   if (!sliderDragging) {
-    updateScaleSliderVisual(settings.scale);
+    updateScaleSliderVisual(menuCompanionId === null ? settings.scale : (activeMenuCompanion()?.sizePercent ?? 100) / 100);
   }
   if (!opacitySliderDragging) {
     updateOpacitySliderVisual(settings.opacity);
@@ -1517,7 +1740,7 @@ function syncUI(): void {
     updateVolumeSliderVisual(settings.soundVolume, settings.soundMuted);
   }
 
-  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
+  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(activeMenuCompanion()?.keyboardLayout ?? settings.keyboardLayout);
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
   syncDeskOptions(settings, isMacPlatform(), padUnavailable);
   document.querySelectorAll<HTMLButtonElement>('[data-kblayout]').forEach((btn) => {
@@ -1573,16 +1796,16 @@ function syncUI(): void {
 
   syncInteractCollapseUI();
 
-  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const scopedBreed = activeMenuCompanion()?.skin ?? settings.catBreed;
+  const activeCat = catList.find((c) => c.id === scopedBreed) ?? catList[0];
   renderBreedPills();
 
-  const renderMode = settings.renderMode === '2d' ? '2d' : '3d';
+  const renderMode = (activeMenuCompanion()?.renderMode ?? settings.renderMode) === '2d' ? '2d' : '3d';
+  const scopedPet = activeMenuCompanion();
+  const scopedCollar = scopedPet?.collarColor ?? settings.collarColor;
   const collarColor =
-    settings.collarColor === 'red' ||
-    settings.collarColor === 'blue' ||
-    settings.collarColor === 'pink' ||
-    settings.collarColor === 'green'
-      ? settings.collarColor
+    scopedCollar === 'red' || scopedCollar === 'blue' || scopedCollar === 'pink' || scopedCollar === 'green'
+      ? scopedCollar
       : 'none';
   document.querySelectorAll<HTMLButtonElement>('[data-rendermode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.rendermode === renderMode);
@@ -1593,19 +1816,20 @@ function syncUI(): void {
     btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
   });
 
-  const isNonCat = isNonCatBreedId(settings.catBreed);
-  const curBreedId = (settings.catBreed || 'black').trim();
+  const isNonCat = isNonCatBreedId(scopedBreed);
+  const curBreedId = (scopedBreed || 'black').trim();
   const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
     curBreedId,
-    settings.catNameTags,
+    scopedPet ? scopedPet.catNameTags : settings.catNameTags,
     activeCat?.name,
     activeCat?.builtin !== false,
   );
-  const breedSwitched = lastSyncedTagBreed !== curBreedId;
-  lastSyncedTagBreed = curBreedId;
+  const scopedTagKey = `${menuCompanionId ?? 'main'}:${curBreedId}`;
+  const breedSwitched = lastSyncedTagBreed !== scopedTagKey;
+  lastSyncedTagBreed = scopedTagKey;
 
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
-  const isNaiwa = settings.catBreed === 'naiwa';
+  const isDafeiyu = scopedBreed === 'dafeiyu';
+  const isNaiwa = scopedBreed === 'naiwa';
   // DaFeiYu is 2D-only and Naiwa is 3D-only — hide render mode switcher (and its divider) for both!
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isNonCat || isWin7UlwMode);
   document.getElementById('render-mode-divider')?.classList.toggle('hidden', isNonCat || isWin7UlwMode);
@@ -1699,9 +1923,11 @@ function syncUI(): void {
   syncInlineWardrobe();
 
   const headerEl = document.getElementById('menu-header');
-  if (headerEl && activeCat) {
-    headerEl.textContent = formatHeaderCatName(activeCat);
-    headerEl.style.color = activeCat.accentColor || '#c8f538';
+  const headerCat = menuCompanionId === null ? activeCat
+    : catList.find((c) => c.id === activeMenuCompanion()?.skin) ?? catList.find((c) => c.id === 'ragdoll');
+  if (headerEl && headerCat) {
+    headerEl.textContent = formatHeaderCatName(headerCat);
+    headerEl.style.color = headerCat.accentColor || '#c8f538';
   }
   if (wardrobeCurrentCharEl && activeCat) {
     wardrobeCurrentCharEl.textContent = formatBreedPillLabel(activeCat);
@@ -2027,7 +2253,8 @@ async function bootstrap(): Promise<void> {
         if (renderModeAttr === '2d' && settings.catBreed === 'naiwa') {
           patch.catBreed = 'black';
         }
-        void applySettingsPatch(patch);
+        if (menuCompanionId === null) void applySettingsPatch(patch);
+        else void changeCompanions({ action: 'set', id: menuCompanionId, renderMode: renderModeAttr });
         return;
       }
 
@@ -2039,28 +2266,23 @@ async function bootstrap(): Promise<void> {
         collarAttr === 'pink' ||
         collarAttr === 'green'
       ) {
-        void applySettingsPatch({ collarColor: collarAttr });
+        flushPendingNameTag();
+        const id = menuCompanionId;
+        tagEdits = tagEdits.then(async () => {
+          if (id === null) await applySettingsPatch({ collarColor: collarAttr });
+          else {
+            await companionsIdle;
+            await changeCompanions({ action: 'set', id, collarColor: collarAttr });
+          }
+        }).catch(console.warn);
         return;
       }
 
       const tagMatAttr = target.dataset.tagmat;
       if (isNameTagMaterial(tagMatAttr)) {
-        const curId = (settings.catBreed || 'black').trim();
-        if (!isNonCatBreedId(curId)) {
-          const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-          const curEntry = resolveCatNameTagEntry(
-            curId,
-            settings.catNameTags,
-            activeCat?.name,
-            activeCat?.builtin !== false,
-          );
-          void applySettingsPatch({
-            catNameTags: {
-              ...(settings.catNameTags ?? {}),
-              [curId]: { ...curEntry, material: tagMatAttr },
-            },
-          });
-        }
+        flushPendingNameTag();
+        const target = tagTarget();
+        if (target) queueTagEdit(target, {material: tagMatAttr});
         return;
       }
 
@@ -2078,7 +2300,8 @@ async function bootstrap(): Promise<void> {
 
       const kbLayoutAttr = target.dataset.kblayout;
       if (isKeyboardLayoutId(kbLayoutAttr)) {
-        void applySettingsPatch({ keyboardLayout: kbLayoutAttr });
+        if (menuCompanionId === null) void applySettingsPatch({ keyboardLayout: kbLayoutAttr });
+        else void changeCompanions({ action: 'set', id: menuCompanionId, keyboardLayout: kbLayoutAttr });
         return;
       }
 
@@ -2101,14 +2324,12 @@ async function bootstrap(): Promise<void> {
 
       const breedAttr = target.dataset.breed;
       if (breedAttr) {
-        if (nameTagDebounceTimer !== null) {
-          window.clearTimeout(nameTagDebounceTimer);
-          nameTagDebounceTimer = null;
-        }
+        flushPendingNameTag();
         nameTagComposing = false;
         const patch: Partial<AppSettings> = { catBreed: breedAttr };
         if (breedAttr === 'naiwa') patch.renderMode = '3d';
-        void applySettingsPatch(patch);
+        if (menuCompanionId === null) void applySettingsPatch(patch);
+        else void changeCompanions({ action: 'set', id: menuCompanionId, skin: breedAttr, ...(breedAttr === 'naiwa' ? { renderMode: '3d' as const } : {}) });
         return;
       }
 
@@ -2160,6 +2381,11 @@ async function bootstrap(): Promise<void> {
             .catch(() => {});
           break;
         case 'toggle-pet-visible': {
+          if (menuCompanionId !== null) {
+            const profile = activeMenuCompanion();
+            if (profile) void changeCompanions({ action: 'set', id: profile.id, visible: !profile.visible });
+            break;
+          }
           const currentlyVisible = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
           void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', {
             visible: !currentlyVisible,
@@ -2238,6 +2464,7 @@ async function bootstrap(): Promise<void> {
           void copyAgentHooksConfig();
           break;
         case 'open-wardrobe':
+          if (menuCompanionId !== null) break;
           void invoke('open_wardrobe_window').catch(() => {});
           break;
         case 'open-tail-picker':
@@ -2345,8 +2572,8 @@ async function bootstrap(): Promise<void> {
           void createDesktopShortcut();
           break;
         case 'reset-pos':
-          void invoke('reset_position');
-          closeMenu();
+          if (menuCompanionId === null) { void invoke('reset_position'); closeMenu(); }
+          else void changeCompanions({ action: 'reset', id: menuCompanionId }).then((ok) => { if (ok) closeMenu(); });
           break;
         case 'check-update':
           void triggerManualUpdateCheck();
@@ -2403,59 +2630,21 @@ async function bootstrap(): Promise<void> {
     if (nameTagClearBtnEl) {
       nameTagClearBtnEl.classList.toggle('hidden', nameTagInputEl.value.trim().length === 0);
     }
-    if (nameTagDebounceTimer !== null) {
-      window.clearTimeout(nameTagDebounceTimer);
-      nameTagDebounceTimer = null;
-    }
-    const flush = () => {
-      nameTagDebounceTimer = null;
-      const curId = (settings.catBreed || 'black').trim();
-      if (isNonCatBreedId(curId)) return;
-      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-      const curEntry = resolveCatNameTagEntry(
-        curId,
-        settings.catNameTags,
-        activeCat?.name,
-        activeCat?.builtin !== false,
-      );
-      const clean = sanitizeTagName(nameTagInputEl.value);
-      if (clean === curEntry.name) {
-        return;
-      }
-      const curCollar =
-        settings.collarColor === 'red' ||
-        settings.collarColor === 'blue' ||
-        settings.collarColor === 'pink' ||
-        settings.collarColor === 'green'
-          ? settings.collarColor
-          : 'none';
-      const nextTags: CatNameTagMap = {
-        ...(settings.catNameTags ?? {}),
-        [curId]: { ...curEntry, name: clean },
-      };
-      const patch: Partial<AppSettings> = { catNameTags: nextTags };
-      if (clean.length > 0 && curCollar === 'none') {
-        patch.collarColor = 'red';
-      }
-      void initReadyPromise.then(() => applySettingsPatch(patch));
-    };
-    if (immediate) {
-      flush();
-    } else {
-      nameTagDebounceTimer = window.setTimeout(flush, 150);
-    }
+    if (nameTagDebounceTimer !== null) window.clearTimeout(nameTagDebounceTimer);
+    nameTagDebounceTimer = null;
+    pendingNameTag = null;
+    const target = tagTarget();
+    if (!target) return;
+    const name = sanitizeTagName(nameTagInputEl.value);
+    pendingNameTag = () => queueTagEdit(target, {name}, true);
+    if (immediate) flushPendingNameTag();
+    else nameTagDebounceTimer = window.setTimeout(flushPendingNameTag, 150);
   };
 
   nameTagSwitch?.addEventListener('change', () => {
-    const hidden = !nameTagSwitch.checked;
-    void initReadyPromise.then(() => {
-      const id = settings.catBreed || 'black';
-      const cat = catList.find((c) => c.id === id);
-      const entry = resolveCatNameTagEntry(id, settings.catNameTags, cat?.name, cat?.builtin !== false);
-      return applySettingsPatch({
-        catNameTags: { ...settings.catNameTags, [id]: { ...entry, hidden } },
-      });
-    });
+    flushPendingNameTag();
+    const target = tagTarget();
+    if (target) queueTagEdit(target, {hidden: !nameTagSwitch.checked});
   });
 
   if (nameTagInputEl) {
@@ -2500,36 +2689,19 @@ async function bootstrap(): Promise<void> {
   if (nameTagClearBtnEl) {
     nameTagClearBtnEl.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (nameTagDebounceTimer !== null) {
-        window.clearTimeout(nameTagDebounceTimer);
-        nameTagDebounceTimer = null;
-      }
+      if (nameTagDebounceTimer !== null) window.clearTimeout(nameTagDebounceTimer);
+      nameTagDebounceTimer = null;
+      pendingNameTag = null;
       nameTagComposing = false;
-      if (nameTagInputEl) {
-        nameTagInputEl.value = '';
-      }
-      const curId = (settings.catBreed || 'black').trim();
-      if (isNonCatBreedId(curId)) return;
-      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-      const curEntry = resolveCatNameTagEntry(
-        curId,
-        settings.catNameTags,
-        activeCat?.name,
-        activeCat?.builtin !== false,
-      );
-      void initReadyPromise.then(() =>
-        applySettingsPatch({
-          catNameTags: {
-            ...(settings.catNameTags ?? {}),
-            [curId]: { ...curEntry, name: '' },
-          },
-        }),
-      );
+      if (nameTagInputEl) nameTagInputEl.value = '';
+      const target = tagTarget();
+      if (target) queueTagEdit(target, {name: ''});
     });
   }
 
   let inTauri = true;
   let loadedWardrobeState: WardrobeState | null = null;
+  menuEl.inert = true;
   try {
     const [
       loadedSettings,
@@ -2542,6 +2714,7 @@ async function bootstrap(): Promise<void> {
       loadedRuntime,
       loadedDisplays,
       loadedFishing,
+      loadedScope,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -2560,7 +2733,9 @@ async function bootstrap(): Promise<void> {
         displays: [],
       })),
       invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+      invoke<number | null>('get_menu_companion_id').catch(() => null),
     ]);
+    setMenuScope(loadedScope);
     settings = loadedSettings;
     loadedWardrobeState = loadedWardrobe;
     adminStatus = loadedAdmin;
@@ -2768,6 +2943,31 @@ async function bootstrap(): Promise<void> {
   if (loadedWardrobeState) {
     setInlineWardrobeState(loadedWardrobeState);
   }
+  document.getElementById('companion-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
+  document.getElementById('companion-quick-add')?.addEventListener('click', () => void changeCompanions({ action: 'add' }));
+  document.getElementById('companion-quick-remove')?.addEventListener('click', () => {
+    const profile = activeMenuCompanion();
+    if (!profile) return;
+    if (confirmingRemoveId !== profile.id) {
+      confirmingRemoveId = profile.id;
+      renderMenuScope();
+      return;
+    }
+    confirmingRemoveId = null;
+    const generation = menuOpenVersion;
+    void changeCompanions({ action: 'remove', id: profile.id }).then((ok) => {
+      if (ok && menuOpenVersion === generation) closeMenu();
+    });
+  });
+  document.getElementById('companion-quick-cancel')?.addEventListener('click', () => {
+    confirmingRemoveId = null;
+    renderMenuScope();
+    document.getElementById('companion-quick-remove')?.focus();
+  });
+  await refreshCompanions().catch((reason) => {
+    const error = document.getElementById('companion-error');
+    if (error) error.textContent = String(reason);
+  });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
   onLocaleLoaded(() => {
     syncUI();
@@ -2926,14 +3126,37 @@ async function bootstrap(): Promise<void> {
       sliderDragging = true;
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
       updateScaleSliderVisual(nextScale);
-      void invoke('preview_scale', { scale: nextScale }).catch(() => {});
+      if (menuCompanionId === null) void invoke('preview_scale', { scale: nextScale }).catch(() => {});
+      else {
+        const p = activeMenuCompanion();
+        if (!p) return;
+        void invoke('preview_companion_scale', { id: p.id, scale: nextScale }).catch(() => {});
+      }
     });
     const commitSliderScale = () => {
       sliderDragging = false;
       const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
-      void applySettingsPatch({ scale: nextScale });
+      if (menuCompanionId === null) void applySettingsPatch({ scale: nextScale });
+      else {
+        const id = menuCompanionId;
+        const version = menuOpenVersion;
+        void changeCompanions({ action: 'set', id, sizePercent: Math.round(nextScale * 100) })
+          .then((ok) => {
+            if (!ok && menuOpenVersion === version) {
+              void invoke('preview_companion_scale', { id, scale: null }).catch(console.warn);
+            }
+          });
+      }
     };
     scaleSliderEl.addEventListener('change', commitSliderScale);
+    scaleSliderEl.addEventListener('pointercancel', () => {
+      sliderDragging = false;
+      const p = activeMenuCompanion();
+      if (p) {
+        updateScaleSliderVisual((p.sizePercent ?? 100) / 100);
+        void invoke('preview_companion_scale', { id: p.id, scale: null }).catch(console.warn);
+      }
+    });
     scaleSliderEl.addEventListener('pointerup', () => {
       sliderDragging = false;
     });
@@ -2944,7 +3167,8 @@ async function bootstrap(): Promise<void> {
       e.stopPropagation();
       sliderDragging = false;
       updateScaleSliderVisual(1.0);
-      void applySettingsPatch({ scale: 1.0 });
+      if (menuCompanionId === null) void applySettingsPatch({ scale: 1.0 });
+      else void changeCompanions({ action: 'set', id: menuCompanionId, sizePercent: 100 });
     });
   }
 
@@ -3015,7 +3239,7 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  if (!inTauri) return;
+  if (!inTauri) { menuEl.inert = false; return; }
 
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevWinDisplayId = settings.windowsDisplayId ?? null;
@@ -3103,8 +3327,16 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen('kuro-menu-opened', async () => {
+  const refreshMenuOnOpen = async (id: number | null) => {
+    const version = ++menuOpenVersion;
+    setMenuScope(id);
+    const quickError = document.getElementById('companion-quick-error');
+    if (quickError) quickError.textContent = '';
+    menuEl.inert = true;
     try {
+      // Flush an edit against the old cat before reading the new menu snapshot.
+      await tagEdits;
+      if (version !== menuOpenVersion) return;
       const [
         latestSettings,
         latestCats,
@@ -3115,6 +3347,7 @@ async function bootstrap(): Promise<void> {
         latestRuntime,
         latestDisplays,
         latestFishing,
+        latestCompanions,
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
@@ -3127,7 +3360,12 @@ async function bootstrap(): Promise<void> {
           () => displaySelectorState,
         ),
         invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+        petRuntimeStatus.companionsSupported
+          ? invoke<CompanionProfile[]>('get_companion_profiles').catch(() => companionProfiles)
+          : Promise.resolve(companionProfiles),
       ]);
+      if (version !== menuOpenVersion) return;
+      companionProfiles = latestCompanions;
       settings = latestSettings;
       knittingState = loadKnittingPersisted();
       if (latestWardrobe) {
@@ -3142,10 +3380,6 @@ async function bootstrap(): Promise<void> {
       switchTab(fishingState.active ? 'interact' : 'appearance');
       recordingPauseHotkey = false;
       nameTagComposing = false;
-      if (nameTagDebounceTimer !== null) {
-        window.clearTimeout(nameTagDebounceTimer);
-        nameTagDebounceTimer = null;
-      }
       if (hkStatus === 'active' || hkStatus === 'conflict' || hkStatus === 'disabled') {
         pauseHotkeyStatus = hkStatus;
       }
@@ -3165,8 +3399,18 @@ async function bootstrap(): Promise<void> {
       syncUI();
       renderFooterUpdateState();
       if (tabBodyEl) tabBodyEl.scrollTop = 0;
-    } catch {}
-  });
+    } catch (error) {
+      console.warn('Could not refresh the cat menu:', error);
+      syncUI();
+    } finally {
+      if (version === menuOpenVersion) menuEl.inert = false;
+    }
+  };
+  await listen<number | null>('kuro-menu-opened', (ev) => { void refreshMenuOnOpen(ev.payload ?? null); });
+  // The initial open event can arrive before listeners in a newly created WebView.
+  const beforeScopeRead = menuOpenVersion;
+  const currentScope = await invoke<number | null>('get_menu_companion_id').catch(() => menuCompanionId);
+  if (menuOpenVersion === beforeScopeRead) await refreshMenuOnOpen(currentScope);
 }
 
 void bootstrap();

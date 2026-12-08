@@ -467,6 +467,7 @@ fn update_placement(app: &AppHandle, window: &WebviewWindow, displays: &[Display
             let _ = apply(window, target);
         }
     }
+    crate::second_cat::recover_offscreen(app);
     let _ = refresh_menu(app, displays);
 }
 

@@ -4132,3 +4132,48 @@ html.win7-ulw-mode .interact-mode-tile {
   background: rgba(255, 255, 255, 0.035);
   border: 1px dashed rgba(255, 255, 255, 0.1);
 }
+
+.companion-manager {
+  padding: 8px 0;
+}
+.companion-manager h3,
+.companion-note {
+  margin: 4px 0;
+}
+.companion-note {
+  font-size: 11px;
+  opacity: .8;
+  overflow-wrap: anywhere;
+}
+.companion-row {
+  padding: 5px 0;
+}
+.companion-row label {
+  display: block;
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.companion-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.companion-controls select {
+  min-width: 0;
+  max-width: 100%;
+}
+.companion-controls button {
+  font: inherit;
+  font-size: 11px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+.companion-manager button:disabled,
+.companion-manager select:disabled {
+  opacity: .5;
+}
+
+.inline-wardrobe-strip.companion-main-only { display: none !important; }
