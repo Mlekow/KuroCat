@@ -7,13 +7,6 @@
   </head>
   <body class="menu-window-body">
     <div id="context-menu" inert class="context-menu floating-side-menu tab-menu-layout scheme-a-menu">
-      <div id="companion-menu-scope" class="hidden" role="status" style="padding: 4px 12px; font-size: 11px; color: inherit"></div>
-      <div id="companion-quick-actions" class="companion-controls hidden" style="padding: 4px 12px">
-        <button id="companion-quick-add" type="button" data-i18n="menu.companion_quick_add">添加伙伴猫</button>
-        <button id="companion-quick-remove" class="hidden" type="button">删除这只猫</button>
-        <button id="companion-quick-cancel" class="hidden" type="button" data-i18n="menu.companion_cancel_remove">取消</button>
-      </div>
-      <div id="companion-quick-error" role="alert" style="padding: 0 12px; font-size: 11px; overflow-wrap: anywhere"></div>
       <!-- Top Bar -->
       <div class="menu-header-row">
         <div class="menu-header" id="menu-header">🐈‍⬛ KuroCat 小黑猫</div>
@@ -504,6 +497,14 @@
                 <span>100%</span>
               </div>
             </div>
+          </section>
+
+          <section class="menu-card hidden" id="companion-quick-actions" aria-label="小猫管理">
+            <button class="menu-item" id="companion-quick-add" type="button" data-i18n="menu.companion_quick_add">添加伙伴猫</button>
+            <button class="menu-item danger hidden" id="companion-quick-remove" type="button">删除这只猫</button>
+            <button class="menu-item hidden" id="companion-quick-cancel" type="button" data-i18n="menu.companion_cancel_remove">取消</button>
+            <div id="companion-unavailable" class="companion-error" role="status"></div>
+            <div id="companion-quick-error" class="companion-error" role="alert"></div>
           </section>
         </div>
 
@@ -1150,13 +1151,14 @@
             </button>
 
             <section class="companion-manager hidden" id="companion-manager" aria-labelledby="companion-heading">
-              <h3 id="companion-heading" data-i18n="menu.companion_heading">小猫管理</h3>
+              <div class="card-head">
+                <span class="card-title" id="companion-heading" data-i18n="menu.companion_heading">小猫管理</span>
+              </div>
               <div id="companion-rows"></div>
               <button class="toggle-row" type="button" id="companion-add">
                 <span class="toggle-label" data-i18n="menu.companion_add">＋ 添加小猫</span>
               </button>
-              <p class="companion-note" data-i18n="menu.companion_note">最多四只。新猫使用 2D，位置和皮肤会自动保存。</p>
-              <span id="companion-error" class="companion-note" role="status"></span>
+              <span id="companion-error" class="companion-error" role="status"></span>
             </section>
 
             <button class="toggle-row" data-action="toggle-top" type="button" role="switch" aria-checked="true" id="sw-top">

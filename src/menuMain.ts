@@ -1381,6 +1381,12 @@ function renderMenuScope(): void {
   const cancel = document.querySelector<HTMLButtonElement>('#companion-quick-cancel');
   const confirming = profile !== undefined && confirmingRemoveId === profile.id;
   actions?.classList.toggle('hidden', !petRuntimeStatus.companionsSupported);
+  actions?.setAttribute('aria-label', t('menu.companion_heading'));
+  const unavailable = document.getElementById('companion-unavailable');
+  if (unavailable) {
+    unavailable.textContent = companionsLoaded && menuCompanionId !== null && !profile
+      ? t('menu.companion_menu_unavailable') : '';
+  }
   if (add) add.disabled = !companionsLoaded || companionsBusy || companionProfiles.length >= 3;
   if (remove) {
     remove.classList.toggle('hidden', !profile);
@@ -1388,14 +1394,6 @@ function renderMenuScope(): void {
     remove.textContent = t(confirming ? 'menu.companion_confirm_remove' : 'menu.companion_quick_remove');
   }
   cancel?.classList.toggle('hidden', !confirming);
-  const scope = document.getElementById('companion-menu-scope');
-  if (!scope) return;
-  scope.classList.toggle('hidden', menuCompanionId === null);
-  if (menuCompanionId !== null) {
-    const index = companionProfiles.findIndex((p) => p.id === menuCompanionId);
-    scope.textContent = index < 0 ? t('menu.companion_menu_unavailable')
-      : t('menu.companion_menu_scope', { number: index + 2 });
-  }
   const visibility = document.getElementById('companion-menu-visibility');
   if (visibility) {
     visibility.textContent = t(menuCompanionId === null ? 'menu.toggle_pet_visible' : 'menu.companion_menu_visibility');
@@ -1474,6 +1472,7 @@ function renderCompanionManager(): void {
       controls.append(size);
       const toggle = document.createElement('button');
       toggle.type = 'button';
+      toggle.className = 'sub-action-btn';
       toggle.disabled = companionsBusy;
       toggle.textContent = t(profile.visible ? 'menu.companion_hide' : 'menu.companion_show');
       toggle.addEventListener('click', () => void changeCompanions({
@@ -1481,6 +1480,7 @@ function renderCompanionManager(): void {
       }));
       const remove = document.createElement('button');
       remove.type = 'button';
+      remove.className = 'sub-action-btn';
       remove.disabled = companionsBusy;
       remove.textContent = t('menu.companion_remove');
       remove.addEventListener('click', () => void changeCompanions({ action: 'remove', id: profile.id }));

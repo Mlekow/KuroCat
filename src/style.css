@@ -4136,14 +4136,19 @@ html.win7-ulw-mode .interact-mode-tile {
 .companion-manager {
   padding: 8px 0;
 }
-.companion-manager h3,
-.companion-note {
-  margin: 4px 0;
-}
-.companion-note {
+.companion-error {
+  padding: 4px 0;
   font-size: 11px;
-  opacity: .8;
+  color: #ff8080;
   overflow-wrap: anywhere;
+}
+.companion-error:empty {
+  display: none;
+}
+#companion-quick-actions .menu-item:disabled {
+  opacity: .5;
+  cursor: default;
+  background: transparent;
 }
 .companion-row {
   padding: 5px 0;
@@ -4161,15 +4166,6 @@ html.win7-ulw-mode .interact-mode-tile {
 .companion-controls select {
   min-width: 0;
   max-width: 100%;
-}
-.companion-controls button {
-  font: inherit;
-  font-size: 11px;
-  color: inherit;
-  background: transparent;
-  border: 1px solid currentColor;
-  border-radius: 5px;
-  padding: 2px 6px;
 }
 .companion-manager button:disabled,
 .companion-manager select:disabled {
